@@ -1,0 +1,28 @@
+# Python virtual environment & bytecode cache
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# Local exported audio & TTS cache
+audio_exports/
+data/tts_cache/
+
+# Personal learning progress
+data/progress.json
+
+# OS, editor & temporary cache files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+*.tmp
+*.bak
+*.swp
+.vscode/
+.idea/

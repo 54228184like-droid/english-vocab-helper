@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>英语词汇积累本 · 本地学习助手</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 顶部导航栏 -->
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <div class="brand-logo" aria-hidden="true">Aa</div>
+          <div>
+            <h1 class="brand-title">英语词汇积累本</h1>
+            <p class="brand-sub">本地离线优先 · 兼容 Google Sheets 9 列格式</p>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <nav class="nav-tabs" aria-label="主导航">
+            <button class="nav-tab active" data-tab="vocab">📚 词库管理</button>
+            <button class="nav-tab" data-tab="practice">🎯 轻量刷题</button>
+            <button class="nav-tab" data-tab="mistakes">
+              🔖 错题本
+              <span class="nav-badge hidden" id="nav-mistake-badge">0</span>
+            </button>
+            <button class="nav-tab" data-tab="audio">🎧 听力磨耳朵</button>
+          </nav>
+          <div class="prompt-split-btn" title="复制给 AI 整理新词的提示词（自动填入今日日期）">
+            <button class="prompt-copy-main" id="btn-topbar-copy-prompt" type="button">
+              📋 复制 AI 提示词
+            </button>
+            <button class="prompt-edit-side" id="btn-topbar-edit-prompt" type="button" title="查看或编辑 AI 提示词模板">
+              查看/编辑
+            </button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <main class="main-container">
+      <!-- 顶部统计栏 -->
+      <section class="stats-grid" aria-label="学习统计">
+        <div class="stat-card" data-stat-filter="all" title="点击查看全部词汇">
+          <span class="stat-label">累计词汇量</span>
+          <strong class="stat-value" id="stat-total">0</strong>
+          <span class="stat-hint">data/vocab.csv</span>
+        </div>
+        <div class="stat-card stat-mastered" data-stat-filter="已掌握" title="点击筛选已掌握词汇">
+          <span class="stat-label">已掌握</span>
+          <strong class="stat-value" id="stat-mastered">0</strong>
+          <span class="stat-hint">继续保持</span>
+        </div>
+        <div class="stat-card stat-review" data-stat-filter="需重点复习" title="点击筛选需重点复习词汇">
+          <span class="stat-label">需重点复习</span>
+          <strong class="stat-value" id="stat-review">0</strong>
+          <span class="stat-hint">优先攻克</span>
+        </div>
+        <div class="stat-card stat-consolidate" data-stat-filter="待巩固" title="点击筛选待巩固词汇">
+          <span class="stat-label">待巩固</span>
+          <strong class="stat-value" id="stat-consolidate">0</strong>
+          <span class="stat-hint">加深印象</span>
+        </div>
+        <div class="stat-card stat-rate">
+          <span class="stat-label">整体掌握率</span>
+          <strong class="stat-value" id="stat-rate">0%</strong>
+          <div class="progress-track">
+            <div class="progress-fill" id="stat-rate-bar" style="width: 0%"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 页面 1：词库管理 -->
+      <section class="tab-panel active" id="panel-vocab">
+        <div class="card toolbar-card">
+          <div class="toolbar-filters">
+            <div class="search-box">
+              <span class="search-icon">🔍</span>
+              <input
+                type="text"
+                id="vocab-search"
+                placeholder="搜索单词、意思、例句或备注..."
+                autocomplete="off"
+              />
+            </div>
+            <select id="vocab-filter-category" class="select-input" aria-label="按分类筛选">
+              <option value="all">全部分类分级</option>
+            </select>
+            <select id="vocab-filter-status" class="select-input" aria-label="按状态筛选">
+              <option value="all">全部掌握状态</option>
+              <option value="已掌握">已掌握</option>
+              <option value="需重点复习">需重点复习</option>
+              <option value="待巩固">待巩固</option>
+            </select>
+          </div>
+          <div class="toolbar-actions">
+            <button class="btn btn-primary" id="btn-open-add">＋ 新增单词</button>
+            <button class="btn btn-secondary" id="btn-open-import">📥 导入词库</button>
+            <button class="btn btn-secondary" id="btn-export-csv">📤 导出 CSV</button>
+          </div>
+        </div>
+
+        <div class="card table-card">
+          <div class="table-meta">
+            <span id="vocab-count-label">共 0 条词汇</span>
+            <span class="muted-tip">点击 🔊 可即时点读发音；状态下拉切换后会自动保存到 CSV</span>
+          </div>
+          <div class="table-scroll">
+            <table class="vocab-table">
+              <thead>
+                <tr>
+                  <th style="width: 22%">单词 / 短语与音标</th>
+                  <th style="width: 13%">分类分级</th>
+                  <th style="width: 17%">常见释义</th>
+                  <th style="width: 26%">生活延伸与易错备注</th>
+                  <th style="width: 12%">掌握状态</th>
+                  <th style="width: 10%">操作</th>
+                </tr>
+              </thead>
+              <tbody id="vocab-tbody"></tbody>
+            </table>
+          </div>
+          <div class="empty-state hidden" id="vocab-empty">
+            <p>没有找到匹配的词汇，可以清空筛选条件或点击“新增单词”。</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- 页面 2：轻量刷题 -->
+      <section class="tab-panel" id="panel-practice">
+        <div class="card practice-setup-card">
+          <div class="practice-setup-row">
+            <div class="setup-group">
+              <label for="practice-status">出题状态范围</label>
+              <select id="practice-status" class="select-input">
+                <option value="all">全部词汇</option>
+                <option value="需重点复习">只刷：需重点复习</option>
+                <option value="待巩固">只刷：待巩固</option>
+                <option value="review_and_consolidate">需重点复习 + 待巩固</option>
+                <option value="已掌握">只刷：已掌握</option>
+              </select>
+            </div>
+            <div class="setup-group">
+              <label for="practice-category">出题分类范围</label>
+              <select id="practice-category" class="select-input">
+                <option value="all">全部分类</option>
+              </select>
+            </div>
+            <div class="setup-group">
+              <label for="practice-order">出题顺序</label>
+              <select id="practice-order" class="select-input">
+                <option value="shuffle">随机打乱</option>
+                <option value="sequential">按词库顺序</option>
+              </select>
+            </div>
+            <div class="setup-summary">
+              <span class="scope-pill" id="practice-scope-count">当前范围：0 词</span>
+              <button class="btn btn-primary" id="btn-practice-restart">🔄 重新开始本轮</button>
+            </div>
+          </div>
+
+          <div class="mode-switcher">
+            <button class="mode-btn active" data-mode="flashcard">
+              <span class="mode-icon">🃏</span>
+              <span>
+                <strong>翻卡速记</strong>
+                <small>看词想意 · 自评更新掌握状态</small>
+              </span>
+            </button>
+            <button class="mode-btn" data-mode="spelling">
+              <span class="mode-icon">✍️</span>
+              <span>
+                <strong>拼写纠错</strong>
+                <small>看中文听音拼写 · 逐字母高亮纠错</small>
+              </span>
+            </button>
+            <button class="mode-btn" data-mode="quiz">
+              <span class="mode-icon">☑️</span>
+              <span>
+                <strong>四选一小测</strong>
+                <small>英选中 / 中选英混合 · 即时判分</small>
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <div class="card practice-stage" id="practice-stage">
+          <!-- 动态渲染当前刷题模式 -->
+        </div>
+      </section>
+
+      <!-- 页面 3：错题本专区 -->
+      <section class="tab-panel" id="panel-mistakes">
+        <div class="card mistake-banner">
+          <div>
+            <h2>🔖 错题本专区（需重点复习）</h2>
+            <p id="mistake-summary-text">集中攻克易错词与混淆词，记住后可一键标记为“已掌握”。</p>
+          </div>
+          <div class="mistake-banner-actions">
+            <button class="btn btn-danger" id="btn-mistake-flashcard">🔥 一键只刷错题（翻卡）</button>
+            <button class="btn btn-secondary" id="btn-mistake-spelling">✍️ 错题拼写纠错</button>
+            <button class="btn btn-secondary" id="btn-mistake-quiz">☑️ 错题四选一</button>
+            <button class="btn btn-secondary" id="btn-mistake-audio">🎧 导出错题听力包</button>
+          </div>
+        </div>
+
+        <div class="mistake-grid" id="mistake-grid"></div>
+        <div class="card empty-state hidden" id="mistake-empty">
+          <h3>🎉 太棒了！目前没有“需重点复习”的错题</h3>
+          <p>继续保持，或者去“轻量刷题”巩固一下其他词汇吧。</p>
+        </div>
+      </section>
+
+      <!-- 页面 4：听力磨耳朵 MP3 导出 -->
+      <section class="tab-panel" id="panel-audio">
+        <div class="audio-layout">
+          <div class="card audio-config-card">
+            <div class="card-header">
+              <h2>🎧 一键导出 MP3 听力磨耳朵包</h2>
+              <p class="muted-tip">使用免费微软自然美音（edge-tts）直接合成，无需安装 ffmpeg。</p>
+            </div>
+
+            <div class="form-grid-2">
+              <div class="form-field">
+                <label for="audio-status-filter">导出范围（按掌握状态）</label>
+                <select id="audio-status-filter" class="select-input">
+                  <option value="需重点复习">所有需重点复习的词（错题优先）</option>
+                  <option value="all">全部词汇</option>
+                  <option value="review_and_consolidate">需重点复习 + 待巩固</option>
+                  <option value="待巩固">仅待巩固的词</option>
+                  <option value="已掌握">仅已掌握的词</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label for="audio-category-filter">导出范围（按分类分级）</label>
+                <select id="audio-category-filter" class="select-input">
+                  <option value="all">全部分类</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="audio-scope-preview" id="audio-scope-preview">
+              当前将导出 <strong>0</strong> 个词
+            </div>
+
+            <div class="form-grid-3">
+              <div class="form-field">
+                <label for="audio-en-voice">英文美音主播</label>
+                <select id="audio-en-voice" class="select-input"></select>
+              </div>
+              <div class="form-field">
+                <label for="audio-zh-voice">中文主播</label>
+                <select id="audio-zh-voice" class="select-input"></select>
+              </div>
+              <div class="form-field">
+                <label for="audio-speed">朗读语速</label>
+                <select id="audio-speed" class="select-input">
+                  <option value="0.8">慢速 0.8x（适合精听跟读）</option>
+                  <option value="1.0" selected>正常 1.0x（推荐日常磨耳朵）</option>
+                  <option value="1.15">稍快 1.15x（熟练复习）</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="template-box">
+              <div class="template-header">
+                <strong>朗读模板设置</strong>
+                <span class="template-preview-text" id="template-preview-text"></span>
+              </div>
+              <div class="template-controls">
+                <label class="inline-control">
+                  英文读
+                  <select id="tpl-en-repeat" class="select-mini">
+                    <option value="1">1</option>
+                    <option value="2" selected>2</option>
+                    <option value="3">3</option>
+                  </select>
+                  遍
+                </label>
+                <label class="inline-control">
+                  停顿
+                  <input type="number" id="tpl-pause-en" class="num-mini" value="1.5" min="0" max="5" step="0.5" />
+                  秒
+                </label>
+                <label class="inline-control check-control">
+                  <input type="checkbox" id="tpl-include-zh" checked />
+                  读中文常见释义
+                </label>
+                <label class="inline-control">
+                  停顿
+                  <input type="number" id="tpl-pause-zh" class="num-mini" value="1.0" min="0" max="5" step="0.5" />
+                  秒
+                </label>
+                <label class="inline-control check-control">
+                  <input type="checkbox" id="tpl-include-example" checked />
+                  读英文例句/延伸
+                </label>
+                <label class="inline-control">
+                  词间停顿
+                  <input type="number" id="tpl-pause-example" class="num-mini" value="2.0" min="0" max="6" step="0.5" />
+                  秒
+                </label>
+              </div>
+            </div>
+
+            <div class="audio-submit-row">
+              <button class="btn btn-primary btn-lg" id="btn-generate-audio">
+                🎧 一键生成 MP3 听力包
+              </button>
+              <button class="btn btn-secondary" id="btn-open-audio-folder">
+                📂 打开音频文件夹
+              </button>
+            </div>
+
+            <div class="audio-progress-box hidden" id="audio-progress-box">
+              <div class="progress-info">
+                <span id="audio-progress-text">正在准备合成...</span>
+                <strong id="audio-progress-pct">0%</strong>
+              </div>
+              <div class="progress-track">
+                <div class="progress-fill" id="audio-progress-bar" style="width: 0%"></div>
+              </div>
+            </div>
+
+            <div class="audio-error-box hidden" id="audio-error-box"></div>
+          </div>
+
+          <div class="card audio-history-card">
+            <div class="card-header row-between">
+              <div>
+                <h3>📁 已导出的听力包（audio_exports/）</h3>
+                <p class="muted-tip">可直接在线试听、下载到手机，或点击按钮打开本地文件夹</p>
+              </div>
+              <button class="btn btn-ghost" id="btn-refresh-audio-list">刷新列表</button>
+            </div>
+            <div id="audio-file-list" class="audio-file-list"></div>
+            <div class="empty-state hidden" id="audio-file-empty">
+              <p>还没有生成过 MP3 听力包，在上方配置好范围后点击“一键生成”即可体验。</p>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 弹窗 1：新增 / 编辑单词 -->
+  <div class="modal-backdrop hidden" id="modal-word">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="modal-word-title">新增单词</h3>
+        <button class="icon-close" data-close-modal="modal-word" aria-label="关闭">✕</button>
+      </div>
+      <form id="form-word" class="modal-body">
+        <input type="hidden" id="word-original-key" />
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label for="f-word">单词 / 短语 <span class="req">*</span></label>
+            <input type="text" id="f-word" required placeholder="例如：brief 或 New chat / chat" />
+          </div>
+          <div class="form-field">
+            <label for="f-date">记录日期</label>
+            <input type="date" id="f-date" />
+          </div>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label for="f-category-select">分类分级</label>
+            <select id="f-category-select" class="select-input"></select>
+            <input
+              type="text"
+              id="f-category-custom"
+              class="hidden mt-6"
+              placeholder="输入新的分类名称，例如：第四档：职场高频"
+            />
+          </div>
+          <div class="form-field">
+            <label for="f-status">掌握状态</label>
+            <select id="f-status" class="select-input">
+              <option value="待巩固">待巩固</option>
+              <option value="需重点复习">需重点复习</option>
+              <option value="已掌握">已掌握</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-field">
+          <label for="f-phonetic">音标与拆音</label>
+          <input type="text" id="f-phonetic" placeholder="例如：/briːf/ 或 /ˈdeɪ.li/（DAY-lee）" />
+        </div>
+
+        <div class="form-field">
+          <label for="f-meaning">常见释义</label>
+          <input type="text" id="f-meaning" placeholder="例如：简短的；简报；概要（多个意思用中文分号；分隔）" />
+        </div>
+
+        <div class="form-field">
+          <label for="f-example">生活延伸与超短例句</label>
+          <textarea id="f-example" rows="2" placeholder="例如：Keep it brief.（长话短说。）"></textarea>
+        </div>
+
+        <div class="form-field">
+          <label for="f-note">易错点与备注</label>
+          <textarea id="f-note" rows="2" placeholder="例如：易与 temporary（临时的）混淆"></textarea>
+        </div>
+
+        <div class="form-field">
+          <label for="f-forms">词形变化与常见搭配</label>
+          <textarea
+            id="f-forms"
+            rows="2"
+            placeholder="例如：过去式: allowed；进行时: allowing；常见搭配: allow access（允许访问）"
+          ></textarea>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close-modal="modal-word">取消</button>
+          <button type="submit" class="btn btn-primary">保存词汇</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 弹窗 2：导入词库（上传 CSV / 粘贴批量文本） -->
+  <div class="modal-backdrop hidden" id="modal-import">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <h3>📥 导入词库（支持 9 列 / 兼容旧 8 列 CSV）</h3>
+        <button class="icon-close" data-close-modal="modal-import" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="import-tabs">
+          <button class="import-tab active" data-import-tab="paste">📋 粘贴文本批量导入（推荐从 AI 对话复制）</button>
+          <button class="import-tab" data-import-tab="file">📄 上传 .csv 文件导入</button>
+        </div>
+
+        <div class="import-pane active" id="import-pane-paste">
+          <div class="import-ai-bar">
+            <div class="import-ai-bar-text">
+              <strong>✨ AI 录词流水线：</strong>先复制提示词发给 AI 整理新词，再把结果直接粘贴到下方即可
+            </div>
+            <div class="import-ai-bar-actions">
+              <button type="button" class="btn btn-primary btn-sm" id="btn-import-copy-prompt">
+                📋 复制给 AI 的整理提示词
+              </button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-import-edit-prompt">
+                查看/编辑
+              </button>
+            </div>
+          </div>
+          <p class="muted-tip">
+            支持直接粘贴 AI 输出的 Markdown 代码块（自动忽略 <code>```csv</code>、<code>```</code>、空行与表头行），并兼容带双引号的 CSV 字段或表格复制行。<br />
+            固定列顺序：<code>记录日期,单词/短语,分类分级,音标与拆音,界面意思,生活延伸与超短例句,掌握状态,易错点与备注,词形变化与常见搭配</code>（旧 8 列数据会自动将第 9 列留空，且兼容表头“常见释义”）
+          </p>
+          <textarea
+            id="import-paste-text"
+            rows="8"
+            placeholder="可直接粘贴 AI 返回的整个 ```csv ... ``` 代码块（支持 9 列或旧 8 列），例如：&#10;2026-12-06,Prompt,第二档：软件功能,/prɒmpt/,提示词；指令,Write a clear prompt.（写一段清晰的提示词。）,待巩固,常用 AI 词汇,复数: prompts；常见搭配: system prompt（系统提示词）"
+          ></textarea>
+        </div>
+
+        <div class="import-pane" id="import-pane-file">
+          <p class="muted-tip">选择从 Google Sheets、Excel 或本软件导出的 <code>.csv</code> 文件（自动兼容 UTF-8 与 GBK 编码）。</p>
+          <label class="file-dropzone" for="import-file-input">
+            <input type="file" id="import-file-input" accept=".csv,text/csv" />
+            <span id="import-file-name">点击选择 .csv 文件</span>
+          </label>
+        </div>
+
+        <div class="duplicate-options">
+          <span>遇到词库中已存在的“单词/短语”时：</span>
+          <label><input type="radio" name="dup-mode" value="skip" checked /> 跳过已有（推荐，保留原记录）</label>
+          <label><input type="radio" name="dup-mode" value="overwrite" /> 覆盖已有（用新导入的内容替换）</label>
+        </div>
+
+        <div class="import-result hidden" id="import-result"></div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close-modal="modal-import">关闭</button>
+          <button type="button" class="btn btn-primary" id="btn-submit-import">开始导入</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗 3：AI 录词提示词模板（查看 / 编辑 / 复制） -->
+  <div class="modal-backdrop hidden" id="modal-prompt">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <h3>📋 AI 录词提示词模板</h3>
+        <button class="icon-close" data-close-modal="modal-prompt" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="prompt-info-banner">
+          <div>
+            复制时会自动将模板中的 <code>{{TODAY}}</code> 替换为今日日期：<strong id="prompt-today-preview"></strong>
+          </div>
+          <span class="muted-tip">保存位置：<code>data/prompt_template.txt</code></span>
+        </div>
+
+        <div class="form-field">
+          <label for="prompt-template-textarea">提示词内容（可直接修改并保存）</label>
+          <textarea id="prompt-template-textarea" rows="15" class="prompt-textarea"></textarea>
+        </div>
+
+        <div class="modal-footer modal-footer-between">
+          <button type="button" class="btn btn-secondary" id="btn-prompt-reset">↩️ 恢复默认</button>
+          <div class="row-actions">
+            <button type="button" class="btn btn-secondary" id="btn-prompt-save">💾 保存修改</button>
+            <button type="button" class="btn btn-primary" id="btn-prompt-copy">📋 一键复制（自动填今日日期）</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 悬浮提示条 -->
+  <div class="toast-container" id="toast-container" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
