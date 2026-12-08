@@ -50,12 +50,15 @@ from storage import (
 from tts_engine import (
     EN_VOICES,
     ZH_VOICES,
+    cancel_precache_job,
     delete_exported_audio,
     get_export_job,
+    get_precache_status,
     list_exported_audio_files,
     prepare_word_for_tts,
     start_export_job,
-    synthesize_single_sync,
+    start_precache_job,
+    synthesize_single_with_cache_info,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -297,14 +300,54 @@ def api_tts_speak():
 
     speak_text = prepare_word_for_tts(text) if lang == "en" else text
     try:
-        audio_bytes = synthesize_single_sync(speak_text, lang=lang, voice=voice, speed=speed)
+        audio_bytes, cache_hit = synthesize_single_with_cache_info(
+            speak_text, lang=lang, voice=voice, speed=speed
+        )
         return Response(
             audio_bytes,
             mimetype="audio/mpeg",
-            headers={"Cache-Control": "public, max-age=86400"},
+            headers={
+                "Cache-Control": "public, max-age=86400",
+                "X-TTS-Cache": "HIT" if cache_hit else "MISS",
+            },
         )
     except Exception as exc:
         return jsonify({"ok": False, "message": str(exc)}), 503
+
+
+@app.route("/api/tts/precache", methods=["POST"])
+def api_tts_precache_start():
+    payload = request.get_json(silent=True) or {}
+    voice = str(payload.get("voice") or "en-US-JennyNeural").strip() or "en-US-JennyNeural"
+    speed = str(payload.get("speed") or "1.0").strip() or "1.0"
+    words = list_vocab_with_progress()
+    started, job = start_precache_job(words, voice=voice, speed=speed)
+    status_info = get_precache_status(words, voice=voice, speed=speed)
+    if not started:
+        return jsonify(
+            {
+                "ok": False,
+                "message": "已有预缓存任务正在运行中，请等待完成或先取消。",
+                "job": job,
+                "coverage": status_info["coverage"],
+            }
+        ), 409
+    return jsonify({"ok": True, "job": job, "coverage": status_info["coverage"]})
+
+
+@app.route("/api/tts/precache/status", methods=["GET"])
+def api_tts_precache_status():
+    voice = str(request.args.get("voice") or "").strip() or None
+    speed = str(request.args.get("speed") or "1.0").strip() or "1.0"
+    words = list_vocab_with_progress()
+    info = get_precache_status(words, voice=voice, speed=speed)
+    return jsonify({"ok": True, "job": info["job"], "coverage": info["coverage"]})
+
+
+@app.route("/api/tts/precache/cancel", methods=["POST"])
+def api_tts_precache_cancel():
+    job = cancel_precache_job()
+    return jsonify({"ok": True, "job": job})
 
 
 @app.route("/api/audio/export", methods=["POST"])

@@ -2,7 +2,7 @@
 
 let reviewHistory = [];
 let audioPreset = null;
-const resultColors = {remembered: "#15803d", fuzzy: "#d97706", forgot: "#dc2626"};
+const resultColors = {remembered: "#2A5B4C", fuzzy: "#B38A42", forgot: "#A24C4C"};
 const audioPreferenceIds = ["audio-en-voice", "audio-zh-voice", "audio-speed", "tpl-en-repeat", "tpl-pause-en", "tpl-pause-zh",
   "tpl-pause-example", "tpl-include-zh", "tpl-include-example"];
 
@@ -71,18 +71,18 @@ function retentionChart() {
   const y = ratio => 170 - ratio * 140;
   const reference = [1, .34, .28, .25, .21, .17];
   let markup = [0, .25, .5, .75, 1].map(value =>
-    `<path d="M50 ${y(value)}H650" stroke="#e2e8f0"/><text x="4" y="${y(value) + 4}" font-size="12">${value * 100}%</text>`).join("");
-  markup += `<polyline fill="none" stroke="#94a3b8" stroke-width="2" stroke-dasharray="6 5" points="${reference.map((value, i) => `${x(i)},${y(value)}`).join(" ")}"/>`;
+    `<path d="M50 ${y(value)}H650" stroke="#DCE3D9"/><text x="4" y="${y(value) + 4}" font-size="12" fill="#566860">${value * 100}%</text>`).join("");
+  markup += `<polyline fill="none" stroke="#9EAE9D" stroke-width="2" stroke-dasharray="6 5" points="${reference.map((value, i) => `${x(i)},${y(value)}`).join(" ")}"/>`;
   const points = buckets.flatMap((bucket, i) => bucket.n ? [[x(i), y(bucket.correct / bucket.n)]] : []);
-  markup += `<polyline fill="none" stroke="#2563eb" stroke-width="2" points="${points.map(point => point.join(",")).join(" ")}"/>`;
+  markup += `<polyline fill="none" stroke="#2A5B4C" stroke-width="2.2" points="${points.map(point => point.join(",")).join(" ")}"/>`;
   buckets.forEach((bucket, i) => {
     const rate = percent(bucket.correct, bucket.n);
-    if (bucket.n) markup += `<circle cx="${x(i)}" cy="${y(bucket.correct / bucket.n)}" r="5" fill="#2563eb"><title>${labels[i]}：${rate}，${bucket.n} 次</title></circle>`;
-    markup += `<text x="${x(i)}" y="190" text-anchor="middle" font-size="12">${labels[i]}</text>
-      <text x="${x(i)}" y="207" text-anchor="middle" font-size="11">${rate} · n=${bucket.n}</text>`;
+    if (bucket.n) markup += `<circle cx="${x(i)}" cy="${y(bucket.correct / bucket.n)}" r="5" fill="#2A5B4C"><title>${labels[i]}：${rate}，${bucket.n} 次</title></circle>`;
+    markup += `<text x="${x(i)}" y="190" text-anchor="middle" font-size="12" fill="#485852">${labels[i]}</text>
+      <text x="${x(i)}" y="207" text-anchor="middle" font-size="11" fill="#76857F">${rate} · n=${bucket.n}</text>`;
   });
   svgChart("retention-chart", "按复习间隔计算的个人记住率", markup);
-  $("curve-note").textContent = "蓝线为个人记录，灰色虚线为艾宾浩斯遗忘曲线的示意参考。15天+ 指超过 15 天。" +
+  $("curve-note").textContent = "黛绿实线为个人记录，灰绿虚线为艾宾浩斯遗忘曲线的示意参考。15天+ 指超过 15 天。" +
     (buckets.reduce((sum, bucket) => sum + bucket.n, 0) < 10 ? " 复习样本还少，积累几天后再看变化。" : "");
 }
 
@@ -93,7 +93,7 @@ function barChart(target, label, rows, forecast = false) {
   const ticks = [...new Set([0, Math.round(maximum / 2), maximum])];
   let markup = ticks.map(value => {
     const y = 174 - value * 145 / maximum;
-    return `<path d="M40 ${y}H655" stroke="#e2e8f0"/><text x="34" y="${y + 4}" text-anchor="end" font-size="11">${value}</text>`;
+    return `<path d="M40 ${y}H655" stroke="#DCE3D9"/><text x="34" y="${y + 4}" text-anchor="end" font-size="11" fill="#566860">${value}</text>`;
   }).join("");
   rows.forEach(({date, counts}, index) => {
     const x = 40 + step * index + (step - width) / 2;
@@ -106,9 +106,9 @@ function barChart(target, label, rows, forecast = false) {
     for (const [result, count] of Object.entries(counts)) {
       const height = count * 145 / maximum;
       bottom -= height;
-      markup += `<rect x="${x}" y="${bottom}" width="${width}" height="${height}" fill="${resultColors[result] || "#2563eb"}"/>`;
+      markup += `<rect x="${x}" y="${bottom}" width="${width}" height="${height}" rx="3" fill="${resultColors[result] || "#2A5B4C"}"/>`;
     }
-    if (rows.length <= 14 || index % 3 === 0) markup += `<text x="${x + width / 2}" y="194" text-anchor="middle" font-size="11">${date.slice(5)}</text>`;
+    if (rows.length <= 14 || index % 3 === 0) markup += `<text x="${x + width / 2}" y="194" text-anchor="middle" font-size="11" fill="#566860">${date.slice(5)}</text>`;
     markup += "</g>";
   });
   svgChart(target, label, markup);
@@ -185,6 +185,11 @@ function blindEnabled() {
   return $("blind-mode").checked && state.practice.mode !== "quiz";
 }
 
+function autoSpeakEnabled() {
+  if (state.practice.mode === "quiz") return false;
+  return blindEnabled() || Boolean($("auto-speak-mode")?.checked);
+}
+
 function playCurrentPracticeWord() {
   const practice = state.practice;
   const word = practice.queue[practice.index];
@@ -194,7 +199,7 @@ function playCurrentPracticeWord() {
 function playBlindWord() {
   const practice = state.practice;
   const word = practice.queue[practice.index];
-  if (state.activeTab !== "practice" || !blindEnabled() || !word
+  if (state.activeTab !== "practice" || !autoSpeakEnabled() || !word
       || practice.blindPlayedIndex === practice.index || practice.flipped || practice.spellingResult) return;
   practice.blindPlayedIndex = practice.index;
   speakText(word["单词/短语"], "en");
@@ -247,6 +252,17 @@ function bindLearning() {
     });
   }
   updateTemplatePreviewText();
+  const autoSpeakBox = $("auto-speak-mode");
+  if (autoSpeakBox) {
+    autoSpeakBox.checked = Boolean(localPreference("learn-english-auto-speak", true));
+    autoSpeakBox.onchange = () => {
+      savePreference("learn-english-auto-speak", autoSpeakBox.checked);
+      if (autoSpeakBox.checked) {
+        state.practice.blindPlayedIndex = null;
+        playBlindWord();
+      }
+    };
+  }
   $("blind-mode").onchange = () => {
     state.practice.blindPlayedIndex = null;
     renderPracticeStage();

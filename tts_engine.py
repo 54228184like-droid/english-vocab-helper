@@ -307,8 +307,8 @@ async def _synthesize_edge_tts_async(text: str, voice: str, rate: str) -> bytes:
             audio_bytes = b"".join(chunks)
             if len(audio_bytes) < 64:
                 raise RuntimeError("No audio was received from edge-tts.")
-            # 原子写入缓存
-            tmp_path = cache_path.with_suffix(".tmp")
+            # 原子写入缓存（独立临时文件名避免并发写冲突）
+            tmp_path = cache_path.with_name(f"{cache_path.stem}.{uuid.uuid4().hex[:6]}.tmp")
             tmp_path.write_bytes(audio_bytes)
             tmp_path.replace(cache_path)
             return audio_bytes
@@ -320,6 +320,32 @@ async def _synthesize_edge_tts_async(text: str, voice: str, rate: str) -> bytes:
     raise RuntimeError(format_tts_error(last_exc or RuntimeError("未知错误")))
 
 
+def _is_cached_audio_valid(cache_path: Path) -> bool:
+    try:
+        return cache_path.exists() and cache_path.stat().st_size > 128
+    except OSError:
+        return False
+
+
+def synthesize_single_with_cache_info(
+    text: str,
+    lang: str = "en",
+    voice: str | None = None,
+    speed: str = "1.0",
+) -> tuple[bytes, bool]:
+    """同步合成单段语音，并返回 (音频字节, 是否命中本地缓存)。命中缓存时不发起任何网络请求。"""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return b"", True
+    rate = RATE_OPTIONS.get(str(speed), "+0%")
+    if not voice:
+        voice = "en-US-JennyNeural" if lang == "en" else "zh-CN-XiaoxiaoNeural"
+    cache_path = _cache_file_path(cleaned, voice, rate)
+    if _is_cached_audio_valid(cache_path):
+        return cache_path.read_bytes(), True
+    return asyncio.run(_synthesize_edge_tts_async(cleaned, voice, rate)), False
+
+
 def synthesize_single_sync(
     text: str,
     lang: str = "en",
@@ -327,10 +353,8 @@ def synthesize_single_sync(
     speed: str = "1.0",
 ) -> bytes:
     """同步合成单段语音（用于网页点读发音或基础自检）。"""
-    rate = RATE_OPTIONS.get(str(speed), "+0%")
-    if not voice:
-        voice = "en-US-JennyNeural" if lang == "en" else "zh-CN-XiaoxiaoNeural"
-    return asyncio.run(_synthesize_edge_tts_async(text, voice, rate))
+    audio_bytes, _ = synthesize_single_with_cache_info(text, lang=lang, voice=voice, speed=speed)
+    return audio_bytes
 
 
 # ---------------- 批量导出任务管理 ----------------
@@ -591,3 +615,275 @@ def start_export_job(words: list[dict[str, Any]], options: dict[str, Any]) -> st
     t = threading.Thread(target=runner, daemon=True)
     t.start()
     return job_id
+
+
+# ---------------- 离线发音批量预缓存管理 ----------------
+
+_precache_lock = threading.RLock()
+_precache_state: dict[str, Any] = {
+    "job_id": "",
+    "status": "idle",  # idle | running | done | cancelled | error
+    "voice": "en-US-JennyNeural",
+    "speed": "1.0",
+    "total": 0,
+    "processed": 0,
+    "downloaded": 0,
+    "skipped": 0,
+    "failed": 0,
+    "failed_items": [],
+    "current_label": "",
+    "cancel_requested": False,
+    "message": "",
+    "started_at": 0.0,
+    "finished_at": 0.0,
+}
+
+
+def build_precache_plan(
+    words: list[dict[str, Any]],
+    voice: str = "en-US-JennyNeural",
+    speed: str = "1.0",
+) -> tuple[list[dict[str, Any]], list[list[Path]]]:
+    """
+    构建离线发音预缓存清单（与 /api/tts/speak 缓存键 100% 对齐）：
+    1. 英文单词/短语：prepare_word_for_tts(word)
+    2. 生活延伸与超短例句中的英文句子：extract_example_for_tts -> lang=='en' -> prepare_word_for_tts(ex)
+    返回：(去重后的待缓存条目列表, 每个词条对应的缓存文件路径列表)
+    """
+    resolved_voice = (voice or "").strip() or "en-US-JennyNeural"
+    rate = RATE_OPTIONS.get(str(speed or "1.0"), "+0%")
+
+    unique_items: list[dict[str, Any]] = []
+    seen_texts: set[str] = set()
+    word_cache_paths: list[list[Path]] = []
+
+    for row in words:
+        word_raw = str(row.get("单词/短语") or "").strip()
+        example_raw = str(row.get("生活延伸与超短例句") or "").strip()
+        paths_for_word: list[Path] = []
+
+        word_speak = prepare_word_for_tts(word_raw)
+        if word_speak:
+            w_path = _cache_file_path(word_speak, resolved_voice, rate)
+            paths_for_word.append(w_path)
+            if word_speak not in seen_texts:
+                seen_texts.add(word_speak)
+                unique_items.append(
+                    {
+                        "text": word_speak,
+                        "label": word_raw or word_speak,
+                        "kind": "单词",
+                        "cache_path": w_path,
+                    }
+                )
+
+        ex_text, ex_lang = extract_example_for_tts(example_raw)
+        if ex_lang == "en" and ex_text:
+            ex_speak = prepare_word_for_tts(ex_text)
+            if ex_speak:
+                e_path = _cache_file_path(ex_speak, resolved_voice, rate)
+                paths_for_word.append(e_path)
+                if ex_speak not in seen_texts:
+                    seen_texts.add(ex_speak)
+                    unique_items.append(
+                        {
+                            "text": ex_speak,
+                            "label": f"{word_raw}（例句）" if word_raw else ex_speak,
+                            "kind": "例句",
+                            "cache_path": e_path,
+                        }
+                    )
+
+        word_cache_paths.append(paths_for_word)
+
+    return unique_items, word_cache_paths
+
+
+def get_tts_cache_coverage(
+    words: list[dict[str, Any]],
+    voice: str = "en-US-JennyNeural",
+    speed: str = "1.0",
+) -> dict[str, Any]:
+    """统计当前词库在指定主播和语速下的本地离线发音缓存覆盖率。"""
+    resolved_voice = (voice or "").strip() or "en-US-JennyNeural"
+    resolved_speed = str(speed or "1.0")
+    unique_items, word_cache_paths = build_precache_plan(words, resolved_voice, resolved_speed)
+
+    cached_items = sum(1 for item in unique_items if _is_cached_audio_valid(item["cache_path"]))
+    cached_words = sum(
+        1 for paths in word_cache_paths if paths and all(_is_cached_audio_valid(p) for p in paths)
+    )
+    total_items = len(unique_items)
+    total_words = len(words)
+
+    return {
+        "voice": resolved_voice,
+        "speed": resolved_speed,
+        "total_words": total_words,
+        "cached_words": cached_words,
+        "total_items": total_items,
+        "cached_items": cached_items,
+        "missing_items": max(0, total_items - cached_items),
+    }
+
+
+def _precache_snapshot() -> dict[str, Any]:
+    with _precache_lock:
+        snap = dict(_precache_state)
+        snap["failed_items"] = list(_precache_state.get("failed_items") or [])
+        total = snap["total"]
+        snap["progress_pct"] = int(round(snap["processed"] * 100 / total)) if total > 0 else (
+            100 if snap["status"] == "done" else 0
+        )
+        return snap
+
+
+def get_precache_status(
+    words: list[dict[str, Any]] | None = None,
+    voice: str | None = None,
+    speed: str = "1.0",
+) -> dict[str, Any]:
+    snap = _precache_snapshot()
+    resolved_voice = (voice or "").strip() or snap.get("voice") or "en-US-JennyNeural"
+    resolved_speed = str(speed or snap.get("speed") or "1.0")
+    result: dict[str, Any] = {"job": snap}
+    if words is not None:
+        result["coverage"] = get_tts_cache_coverage(words, resolved_voice, resolved_speed)
+    return result
+
+
+def cancel_precache_job() -> dict[str, Any]:
+    with _precache_lock:
+        if _precache_state["status"] == "running":
+            _precache_state["cancel_requested"] = True
+            _precache_state["message"] = "正在取消预缓存任务..."
+        return _precache_snapshot()
+
+
+async def _run_precache_async(
+    job_id: str,
+    pending_items: list[dict[str, Any]],
+    voice: str,
+    rate: str,
+) -> None:
+    sem = asyncio.Semaphore(3)
+
+    async def fetch_one(item: dict[str, Any]) -> None:
+        with _precache_lock:
+            if _precache_state["job_id"] != job_id or _precache_state["cancel_requested"]:
+                return
+
+        async with sem:
+            with _precache_lock:
+                if _precache_state["job_id"] != job_id or _precache_state["cancel_requested"]:
+                    return
+                _precache_state["current_label"] = item["label"]
+
+            try:
+                await _synthesize_edge_tts_async(item["text"], voice, rate)
+                with _precache_lock:
+                    if _precache_state["job_id"] == job_id:
+                        _precache_state["downloaded"] += 1
+                        _precache_state["processed"] += 1
+            except Exception as exc:
+                with _precache_lock:
+                    if _precache_state["job_id"] == job_id:
+                        _precache_state["failed"] += 1
+                        _precache_state["processed"] += 1
+                        _precache_state["failed_items"].append(
+                            {
+                                "label": item["label"],
+                                "kind": item["kind"],
+                                "error": str(exc),
+                            }
+                        )
+            # 轻度节流，避免高频触发微软接口限流
+            await asyncio.sleep(0.12)
+
+    tasks = [asyncio.create_task(fetch_one(item)) for item in pending_items]
+    if tasks:
+        await asyncio.gather(*tasks)
+
+
+def start_precache_job(
+    words: list[dict[str, Any]],
+    voice: str = "en-US-JennyNeural",
+    speed: str = "1.0",
+) -> tuple[bool, dict[str, Any]]:
+    """启动单实例后台离线发音预缓存任务。若已有任务在跑则返回 (False, 当前状态)。"""
+    resolved_voice = (voice or "").strip() or "en-US-JennyNeural"
+    resolved_speed = str(speed or "1.0")
+    rate = RATE_OPTIONS.get(resolved_speed, "+0%")
+
+    with _precache_lock:
+        if _precache_state["status"] == "running":
+            return False, _precache_snapshot()
+
+        unique_items, _ = build_precache_plan(words, resolved_voice, resolved_speed)
+        pending_items: list[dict[str, Any]] = []
+        skipped = 0
+        for item in unique_items:
+            if _is_cached_audio_valid(item["cache_path"]):
+                skipped += 1
+            else:
+                pending_items.append(item)
+
+        job_id = uuid.uuid4().hex[:12]
+        now = time.time()
+        _precache_state.update(
+            {
+                "job_id": job_id,
+                "status": "running" if pending_items else "done",
+                "voice": resolved_voice,
+                "speed": resolved_speed,
+                "total": len(unique_items),
+                "processed": skipped,
+                "downloaded": 0,
+                "skipped": skipped,
+                "failed": 0,
+                "failed_items": [],
+                "current_label": "",
+                "cancel_requested": False,
+                "message": (
+                    "全部发音均已在本地缓存，无需重复下载。"
+                    if not pending_items
+                    else f"准备缓存 {len(pending_items)} 条未下载发音（已跳过 {skipped} 条）..."
+                ),
+                "started_at": now,
+                "finished_at": now if not pending_items else 0.0,
+            }
+        )
+        initial_snap = _precache_snapshot()
+
+    if not pending_items:
+        return True, initial_snap
+
+    def runner() -> None:
+        try:
+            asyncio.run(_run_precache_async(job_id, pending_items, resolved_voice, rate))
+            with _precache_lock:
+                if _precache_state["job_id"] != job_id:
+                    return
+                cancelled = bool(_precache_state["cancel_requested"])
+                _precache_state["status"] = "cancelled" if cancelled else "done"
+                _precache_state["current_label"] = ""
+                _precache_state["finished_at"] = time.time()
+                dl = _precache_state["downloaded"]
+                sk = _precache_state["skipped"]
+                fl = _precache_state["failed"]
+                if cancelled:
+                    _precache_state["message"] = f"已取消预缓存：新下载 {dl} 条，已跳过 {sk} 条，失败 {fl} 条。"
+                elif fl > 0:
+                    _precache_state["message"] = f"预缓存完成：新下载 {dl} 条，已跳过 {sk} 条，失败 {fl} 条。"
+                else:
+                    _precache_state["message"] = f"预缓存完成：新下载 {dl} 条，已跳过 {sk} 条，全部发音已可离线秒读。"
+        except Exception as exc:
+            with _precache_lock:
+                if _precache_state["job_id"] == job_id:
+                    _precache_state["status"] = "error"
+                    _precache_state["current_label"] = ""
+                    _precache_state["finished_at"] = time.time()
+                    _precache_state["message"] = f"预缓存异常中断：{exc}"
+
+    threading.Thread(target=runner, daemon=True).start()
+    return True, initial_snap

@@ -105,6 +105,22 @@
             <a class="btn btn-secondary" href="/api/backup" download>整本备份（ZIP）</a>
             <button class="btn btn-secondary" id="restore-backup">从备份恢复</button>
             <input type="file" id="restore-file" accept=".zip" hidden>
+            <button class="btn btn-secondary" id="btn-precache-tts">⚡ 一键缓存全部发音</button>
+            <span class="tts-cache-badge" id="tts-cache-badge" title="当前英文主播的本地离线语音缓存覆盖情况">离线语音：检测中...</span>
+          </div>
+          <div class="precache-panel hidden" id="precache-panel">
+            <div class="precache-header">
+              <span id="precache-status-text">正在准备缓存发音...</span>
+              <div class="precache-header-right">
+                <strong id="precache-pct">0%</strong>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-precache">取消</button>
+                <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-close-precache">收起</button>
+              </div>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" id="precache-progress-bar" style="width: 0%"></div>
+            </div>
+            <div class="precache-failed-box hidden" id="precache-failed-box"></div>
           </div>
         </div>
 
@@ -192,7 +208,10 @@
           </div>
         </div>
 
-        <label id="blind-control"><input type="checkbox" id="blind-mode"> 盲听模式</label>
+        <div class="practice-toggles" id="practice-toggles">
+          <label id="auto-speak-control"><input type="checkbox" id="auto-speak-mode" checked> 切词自动发音</label>
+          <label id="blind-control"><input type="checkbox" id="blind-mode"> 盲听模式</label>
+        </div>
         <div class="card practice-stage" id="practice-stage">
           <!-- 动态渲染当前刷题模式 -->
         </div>

@@ -183,15 +183,35 @@ function speakWithBrowserFallback(text, lang = "en") {
   }
 }
 
-async function speakText(text, lang = "en", btnEl = null) {
-  const cleaned = (text || "").trim();
-  if (!cleaned) return;
+let speakRequestSeq = 0;
+let speakAbortController = null;
 
+function stopCurrentSpeech() {
+  speakRequestSeq += 1;
+  if (speakAbortController) {
+    speakAbortController.abort();
+    speakAbortController = null;
+  }
   if (state.audioPlayer) {
     state.audioPlayer.pause();
     state.audioPlayer = null;
   }
+  if ("speechSynthesis" in window) {
+    try {
+      window.speechSynthesis.cancel();
+    } catch (_) {}
+  }
   document.querySelectorAll(".speak-btn.speaking").forEach((b) => b.classList.remove("speaking"));
+}
+
+async function speakText(text, lang = "en", btnEl = null) {
+  const cleaned = (text || "").trim();
+  if (!cleaned) return;
+
+  stopCurrentSpeech();
+  const reqSeq = speakRequestSeq;
+  const controller = new AbortController();
+  speakAbortController = controller;
   if (btnEl) btnEl.classList.add("speaking");
 
   const voice =
@@ -201,7 +221,8 @@ async function speakText(text, lang = "en", btnEl = null) {
   const url = `/api/tts/speak?text=${encodeURIComponent(cleaned)}&lang=${encodeURIComponent(lang)}&voice=${encodeURIComponent(voice)}`;
 
   try {
-    const res = await fetch(url);
+    const res = await fetch(url, { signal: controller.signal });
+    if (reqSeq !== speakRequestSeq) return;
     if (!res.ok) {
       let errMsg = "微软语音服务暂时无法连接";
       try {
@@ -218,6 +239,7 @@ async function speakText(text, lang = "en", btnEl = null) {
     }
 
     const blob = await res.blob();
+    if (reqSeq !== speakRequestSeq) return;
     const objectUrl = URL.createObjectURL(blob);
     const audio = new Audio(objectUrl);
     state.audioPlayer = audio;
@@ -228,10 +250,12 @@ async function speakText(text, lang = "en", btnEl = null) {
     audio.onended = cleanup;
     audio.onerror = () => {
       cleanup();
-      speakWithBrowserFallback(cleaned, lang);
+      if (reqSeq === speakRequestSeq) speakWithBrowserFallback(cleaned, lang);
     };
     await audio.play();
-  } catch (_) {
+  } catch (err) {
+    if (err && err.name === "AbortError") return;
+    if (reqSeq !== speakRequestSeq) return;
     if (!state.ttsFallbackNotified) {
       showToast("微软语音服务暂时无法连接，已自动切换为浏览器自带发音。", "warn", 4800);
       state.ttsFallbackNotified = true;
@@ -340,6 +364,7 @@ async function loadMetaAndVocab() {
 
   populateVoiceSelects();
   renderAll();
+  refreshTtsCacheStatus();
 }
 
 async function refreshVocabOnly() {
@@ -347,6 +372,7 @@ async function refreshVocabOnly() {
   state.vocab = vocabRes.items || [];
   state.stats = vocabRes.stats;
   renderAll();
+  refreshTtsCacheStatus();
 }
 
 function populateVoiceSelects() {
@@ -449,8 +475,9 @@ function switchTab(tabName) {
     panel.classList.toggle("active", panel.id === `panel-${tabName}`);
   });
 
-  if (tabName === "practice" && state.practice.queue.length === 0) {
-    startPracticeRound();
+  if (tabName === "practice") {
+    if (state.practice.queue.length === 0) startPracticeRound();
+    else playBlindWord();
   }
   if (tabName === "audio") {
     loadAudioFileList();
@@ -782,6 +809,7 @@ function updateRoundRetry(item, retry) {
 
 function startPracticeRound(customItems = null, ordered = false) {
   if (state.practice.ratingPending) return;
+  stopCurrentSpeech();
   state.practice.attemptId = null;
   let list = customItems ? [...customItems] : getScopedPracticeWords();
   if (!ordered && $("practice-order").value === "shuffle") {
@@ -804,7 +832,9 @@ function startPracticeRound(customItems = null, ordered = false) {
 
 function renderPracticeStage() {
   const practice = state.practice;
-  $("blind-control").hidden = practice.mode === "quiz";
+  const hideToggles = practice.mode === "quiz";
+  if ($("practice-toggles")) $("practice-toggles").hidden = hideToggles;
+  $("blind-control").hidden = hideToggles;
   playBlindWord();
   const stage = $("practice-stage");
   const p = state.practice;
@@ -876,6 +906,7 @@ function buildStageHeaderHtml() {
 function advanceFlashcard() {
   const p = state.practice;
   if (p.ratingPending) return;
+  stopCurrentSpeech();
   p.attemptId = null;
   p.index += 1;
   p.flipped = false;
@@ -1287,6 +1318,7 @@ function renderSpellingMode() {
     const nextBtn = $("sp-next-btn");
     nextBtn.focus();
     nextBtn.onclick = () => {
+      stopCurrentSpeech();
       p.index += 1;
       p.spellingResult = null;
       renderPracticeStage();
@@ -1949,6 +1981,12 @@ function bindEvents() {
     switchTab("audio");
   };
 
+  // 离线语音批量预缓存
+  $("btn-precache-tts").onclick = handleStartPrecache;
+  $("btn-cancel-precache").onclick = handleCancelPrecache;
+  $("btn-close-precache").onclick = () => $("precache-panel").classList.add("hidden");
+  $("audio-en-voice").addEventListener("change", () => refreshTtsCacheStatus());
+
   // 刷题设置与模式切换
   $("practice-status").onchange = () => {
     updatePracticeScopeCount();
@@ -2093,6 +2131,184 @@ function bindEvents() {
       }
     }
   });
+}
+
+// ---------------- 离线发音批量预缓存 ----------------
+
+let precachePollTimer = null;
+
+function getActiveEnVoice() {
+  return $("audio-en-voice")?.value || "en-US-JennyNeural";
+}
+
+function updateTtsCacheBadge(coverage) {
+  const badge = $("tts-cache-badge");
+  if (!badge || !coverage) return;
+  const cachedWords = Number(coverage.cached_words || 0);
+  const totalWords = Number(coverage.total_words || 0);
+  const cachedItems = Number(coverage.cached_items || 0);
+  const totalItems = Number(coverage.total_items || 0);
+  const isFull = totalItems > 0 && cachedItems >= totalItems;
+  badge.textContent = `离线语音：${cachedWords}/${totalWords} 词`;
+  badge.title = `当前主播 ${coverage.voice}：已缓存 ${cachedItems} / ${totalItems} 条发音（含单词与英文例句）`;
+  badge.classList.toggle("is-full", isFull);
+}
+
+function renderPrecachePanel(job, showPanel = false) {
+  const panel = $("precache-panel");
+  const btnStart = $("btn-precache-tts");
+  const btnCancel = $("btn-cancel-precache");
+  const btnClose = $("btn-close-precache");
+  const textEl = $("precache-status-text");
+  const pctEl = $("precache-pct");
+  const barEl = $("precache-progress-bar");
+  const failedBox = $("precache-failed-box");
+  if (!panel || !job) return;
+
+  const isRunning = job.status === "running";
+  if (btnStart) {
+    btnStart.disabled = isRunning;
+    btnStart.textContent = isRunning ? "⏳ 正在缓存发音..." : "⚡ 一键缓存全部发音";
+  }
+
+  if (showPanel || isRunning) {
+    panel.classList.remove("hidden");
+  }
+
+  const pct = Number(job.progress_pct || 0);
+  pctEl.textContent = `${pct}%`;
+  barEl.style.width = `${pct}%`;
+
+  if (isRunning) {
+    const cur = job.current_label ? ` · 当前：${job.current_label}` : "";
+    textEl.textContent = `正在缓存 ${job.processed} / ${job.total}（已跳过 ${job.skipped}，失败 ${job.failed}）${cur}`;
+    btnCancel.classList.remove("hidden");
+    btnCancel.disabled = Boolean(job.cancel_requested);
+    btnClose.classList.add("hidden");
+  } else {
+    textEl.textContent =
+      job.message ||
+      `已处理 ${job.processed} / ${job.total}（新下载 ${job.downloaded}，已跳过 ${job.skipped}，失败 ${job.failed}）`;
+    btnCancel.classList.add("hidden");
+    btnClose.classList.remove("hidden");
+  }
+
+  const failedItems = job.failed_items || [];
+  if (failedItems.length > 0) {
+    const names = failedItems.map((it) => it.label).join("、");
+    failedBox.textContent = `以下 ${failedItems.length} 条发音缓存失败（可稍后重试）：${names}`;
+    failedBox.classList.remove("hidden");
+  } else {
+    failedBox.classList.add("hidden");
+    failedBox.textContent = "";
+  }
+}
+
+function stopPrecachePolling() {
+  if (precachePollTimer) {
+    clearTimeout(precachePollTimer);
+    precachePollTimer = null;
+  }
+}
+
+async function pollPrecacheOnce() {
+  try {
+    const voice = getActiveEnVoice();
+    const res = await apiJson(`/api/tts/precache/status?voice=${encodeURIComponent(voice)}`);
+    updateTtsCacheBadge(res.coverage);
+    const job = res.job;
+    renderPrecachePanel(job, true);
+
+    if (job && job.status === "running") {
+      precachePollTimer = setTimeout(pollPrecacheOnce, 600);
+      return;
+    }
+
+    stopPrecachePolling();
+    if (job) {
+      if (job.status === "done") {
+        const failedCount = Number(job.failed || 0);
+        if (failedCount > 0) {
+          showToast(
+            `预缓存完成：新下载 ${job.downloaded} 条，跳过 ${job.skipped} 条，失败 ${failedCount} 条。`,
+            "warn",
+            5500
+          );
+        } else {
+          showToast(
+            `离线语音缓存完成：新下载 ${job.downloaded} 条，跳过 ${job.skipped} 条。`,
+            "success",
+            4500
+          );
+        }
+      } else if (job.status === "cancelled") {
+        showToast(job.message || "已取消发音预缓存。", "warn", 4000);
+      } else if (job.status === "error") {
+        showToast(job.message || "发音预缓存失败。", "error", 5000);
+      }
+    }
+  } catch (err) {
+    stopPrecachePolling();
+    const btnStart = $("btn-precache-tts");
+    if (btnStart) {
+      btnStart.disabled = false;
+      btnStart.textContent = "⚡ 一键缓存全部发音";
+    }
+    showToast("查询预缓存进度失败：" + err.message, "error");
+  }
+}
+
+async function refreshTtsCacheStatus() {
+  try {
+    const voice = getActiveEnVoice();
+    const res = await apiJson(`/api/tts/precache/status?voice=${encodeURIComponent(voice)}`);
+    updateTtsCacheBadge(res.coverage);
+    if (res.job && res.job.status === "running") {
+      renderPrecachePanel(res.job, true);
+      stopPrecachePolling();
+      precachePollTimer = setTimeout(pollPrecacheOnce, 600);
+    }
+  } catch (_) {}
+}
+
+async function handleStartPrecache() {
+  const btnStart = $("btn-precache-tts");
+  if (!btnStart || btnStart.disabled) return;
+  btnStart.disabled = true;
+  btnStart.textContent = "⏳ 正在准备...";
+
+  try {
+    const voice = getActiveEnVoice();
+    const res = await apiJson("/api/tts/precache", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ voice, speed: "1.0" }),
+    });
+    updateTtsCacheBadge(res.coverage);
+    renderPrecachePanel(res.job, true);
+    if (res.job && res.job.status === "running") {
+      stopPrecachePolling();
+      precachePollTimer = setTimeout(pollPrecacheOnce, 500);
+    } else if (res.job && res.job.status === "done") {
+      showToast(res.job.message || "全部发音均已在本地缓存。", "success", 3800);
+    }
+  } catch (err) {
+    btnStart.disabled = false;
+    btnStart.textContent = "⚡ 一键缓存全部发音";
+    showToast(err.message || "启动预缓存失败。", "error", 4500);
+    refreshTtsCacheStatus();
+  }
+}
+
+async function handleCancelPrecache() {
+  const btnCancel = $("btn-cancel-precache");
+  if (btnCancel) btnCancel.disabled = true;
+  try {
+    const res = await apiJson("/api/tts/precache/cancel", { method: "POST" });
+    if (res.job) renderPrecachePanel(res.job, true);
+  } catch (err) {
+    showToast("取消失败：" + err.message, "error");
+  }
 }
 
 // ---------------- 初始化 ----------------
