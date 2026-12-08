@@ -9,6 +9,9 @@
 from __future__ import annotations
 
 import argparse
+import zipfile
+import csv
+from uuid import UUID
 import os
 import socket
 import subprocess
@@ -23,6 +26,10 @@ from flask import Flask, Response, jsonify, request, send_from_directory
 
 from storage import (
     AUDIO_EXPORTS_DIR,
+    ProgressError,
+    list_review_history,
+    export_backup,
+    restore_backup,
     CSV_HEADERS,
     DEFAULT_PROMPT_TEMPLATE,
     PROMPT_TEMPLATE_PATH,
@@ -59,6 +66,38 @@ app.config["JSON_AS_ASCII"] = False
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024  # 16MB 上传上限
 
 ensure_storage_initialized()
+
+
+@app.errorhandler(ProgressError)
+def progress_error(exc):
+    return jsonify(ok=False, message=str(exc)), 409
+
+
+@app.route("/api/review-history")
+def api_review_history():
+    return jsonify(ok=True, records=list_review_history())
+
+
+@app.route("/api/backup")
+def api_backup():
+    return Response(export_backup(), mimetype="application/zip", headers={
+        "Content-Disposition": "attachment; filename=learn_english_backup.zip",
+        "Cache-Control": "no-store",
+    })
+
+
+@app.route("/api/backup/restore", methods=["POST"])
+def api_restore():
+    upload = request.files.get("file")
+    if upload is None:
+        return jsonify(ok=False, message="请选择备份 ZIP。"), 400
+    try:
+        restore_backup(upload.read())
+    except (ValueError, zipfile.BadZipFile, csv.Error, RuntimeError, NotImplementedError):
+        return jsonify(ok=False, message="备份无效，未恢复数据。"), 400
+    except OSError:
+        return jsonify(ok=False, message="恢复写入失败，请检查磁盘或文件占用。"), 500
+    return jsonify(ok=True, message="已恢复整本备份。")
 
 
 @app.route("/")
@@ -170,7 +209,15 @@ def api_practice_record():
     is_correct = bool(payload.get("is_correct", False))
     mode = str(payload.get("mode") or "flashcard")
     new_status = payload.get("new_status")
-    ok, msg, detail = record_practice_result(word_key, is_correct, mode, new_status)
+    attempt_id = payload.get("attempt_id")
+    if attempt_id is not None:
+        try:
+            attempt_id = str(UUID(attempt_id))
+        except (ValueError, TypeError, AttributeError):
+            return jsonify(ok=False, message="翻卡答题编号无效。"), 400
+    if mode not in ("flashcard", "spelling", "quiz"):
+        return jsonify(ok=False, message="练习模式无效。"), 400
+    ok, msg, detail = record_practice_result(word_key, is_correct, mode, new_status, attempt_id)
     if not ok:
         return jsonify({"ok": False, "message": msg}), 400
     return jsonify(
@@ -189,6 +236,8 @@ def api_import_vocab():
     csv_text = ""
 
     if request.content_type and "multipart/form-data" in request.content_type:
+        preview = request.form.get("preview") == "1"
+        token = request.form.get("token")
         duplicate_mode = request.form.get("duplicate_mode", "skip")
         file_obj = request.files.get("file")
         if file_obj is None:
@@ -204,14 +253,17 @@ def api_import_vocab():
             csv_text = raw_bytes.decode("utf-8", errors="replace")
     else:
         payload = request.get_json(silent=True) or {}
+        preview = payload.get("preview") is True
+        token = payload.get("token")
         csv_text = str(payload.get("text") or "")
         duplicate_mode = str(payload.get("duplicate_mode") or "skip")
 
     if duplicate_mode not in ("skip", "overwrite"):
         duplicate_mode = "skip"
 
-    result = import_csv_text(csv_text, duplicate_mode=duplicate_mode)
-    result["stats"] = get_stats_and_categories()
+    result = import_csv_text(csv_text, duplicate_mode, preview, token)
+    if result.get("ok") and not preview:
+        result["stats"] = get_stats_and_categories()
     status_code = 200 if result.get("ok") else 400
     return jsonify(result), status_code
 
@@ -263,7 +315,16 @@ def api_audio_export():
 
     all_words = list_vocab_with_progress()
     filtered = []
+    word_keys = payload.get("word_keys")
+    if word_keys is not None and (not isinstance(word_keys, list)
+                                  or any(not isinstance(key, str) for key in word_keys)):
+        return jsonify(ok=False, message="选词范围无效。"), 400
+    selected = set(word_keys) if word_keys is not None else None
     for item in all_words:
+        if selected is not None:
+            if item["_key"] in selected:
+                filtered.append(item)
+            continue
         if status_filter == "review_and_consolidate":
             if item["掌握状态"] not in ("需重点复习", "待巩固"):
                 continue
@@ -279,7 +340,9 @@ def api_audio_export():
         return jsonify({"ok": False, "message": "当前筛选范围内没有可导出的词汇，请调整筛选条件。"}), 400
 
     scope_parts = []
-    if status_filter == "all":
+    if selected is not None:
+        scope_parts.append("场景选词")
+    elif status_filter == "all":
         scope_parts.append("全部词汇")
     elif status_filter == "review_and_consolidate":
         scope_parts.append("未掌握词汇")

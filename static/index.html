@@ -26,6 +26,7 @@
               🔖 错题本
               <span class="nav-badge hidden" id="nav-mistake-badge">0</span>
             </button>
+            <button class="nav-tab" data-tab="learning">学习统计</button>
             <button class="nav-tab" data-tab="audio">🎧 听力磨耳朵</button>
           </nav>
           <div class="prompt-split-btn" title="复制给 AI 整理新词的提示词（自动填入今日日期）">
@@ -42,6 +43,8 @@
 
     <main class="main-container">
       <!-- 顶部统计栏 -->
+      <button class="btn btn-primary" id="today-review">今日复习 · <span id="today-review-count">0</span> 词</button>
+      <button class="btn btn-secondary" id="goal-summary">今日目标 0 / 20</button>
       <section class="stats-grid" aria-label="学习统计">
         <div class="stat-card" data-stat-filter="all" title="点击查看全部词汇">
           <span class="stat-label">累计词汇量</span>
@@ -99,6 +102,9 @@
             <button class="btn btn-primary" id="btn-open-add">＋ 新增单词</button>
             <button class="btn btn-secondary" id="btn-open-import">📥 导入词库</button>
             <button class="btn btn-secondary" id="btn-export-csv">📤 导出 CSV</button>
+            <a class="btn btn-secondary" href="/api/backup" download>整本备份（ZIP）</a>
+            <button class="btn btn-secondary" id="restore-backup">从备份恢复</button>
+            <input type="file" id="restore-file" accept=".zip" hidden>
           </div>
         </div>
 
@@ -186,6 +192,7 @@
           </div>
         </div>
 
+        <label id="blind-control"><input type="checkbox" id="blind-mode"> 盲听模式</label>
         <div class="card practice-stage" id="practice-stage">
           <!-- 动态渲染当前刷题模式 -->
         </div>
@@ -214,6 +221,39 @@
       </section>
 
       <!-- 页面 4：听力磨耳朵 MP3 导出 -->
+      <section class="tab-panel" id="panel-learning">
+        <section class="card learning-card">
+          <h2>学习概览</h2>
+          <div id="learning-overview" class="learning-grid"></div>
+          <form id="goal-form" class="learning-actions">
+            <label for="daily-goal">每日目标（词）</label>
+            <input id="daily-goal" type="number" min="1" max="10000" required value="20">
+            <button class="btn btn-secondary">保存目标</button>
+          </form>
+          <progress id="goal-progress" value="0" max="20" aria-label="今日目标进度"></progress>
+        </section>
+        <section class="card learning-card">
+          <h2>个人遗忘曲线</h2>
+          <p id="curve-note"></p>
+          <div id="retention-chart"></div>
+        </section>
+        <section class="card learning-card">
+          <h2>每日学习与遗忘趋势</h2>
+          <label>范围 <select id="trend-range"><option value="14">近 14 天</option><option value="30">近 30 天</option></select></label>
+          <p>记住（绿） · 模糊（橙） · 忘了（红）</p>
+          <div id="trend-chart"></div>
+        </section>
+        <div class="learning-columns">
+          <section class="card learning-card"><h2>未来 7 天复习预报</h2><div id="forecast-chart"></div></section>
+          <section class="card learning-card">
+            <h2>顽固词 Top 10</h2><ol id="stubborn-words"></ol>
+            <div class="learning-actions">
+              <button class="btn btn-primary" id="retrain-stubborn">立刻重练顽固词</button>
+              <button class="btn btn-secondary" id="export-stubborn">一键导出音频</button>
+            </div>
+          </section>
+        </div>
+      </section>
       <section class="tab-panel" id="panel-audio">
         <div class="audio-layout">
           <div class="card audio-config-card">
@@ -241,6 +281,12 @@
               </div>
             </div>
 
+            <div class="learning-actions" aria-label="一键场景打包">
+              <button class="btn btn-secondary" data-audio-preset="today">今日复习词</button>
+              <button class="btn btn-secondary" data-audio-preset="new">近 7 天新词</button>
+              <button class="btn btn-secondary" data-audio-preset="stubborn">顽固错题词</button>
+              <button class="btn btn-secondary" data-audio-preset="consolidate">全部待巩固</button>
+            </div>
             <div class="audio-scope-preview" id="audio-scope-preview">
               当前将导出 <strong>0</strong> 个词
             </div>
@@ -479,7 +525,7 @@
 
         <div class="modal-footer">
           <button type="button" class="btn btn-secondary" data-close-modal="modal-import">关闭</button>
-          <button type="button" class="btn btn-primary" id="btn-submit-import">开始导入</button>
+          <button type="button" class="btn btn-primary" id="btn-submit-import">预览导入</button>
         </div>
       </div>
     </div>
@@ -517,8 +563,17 @@
   </div>
 
   <!-- 悬浮提示条 -->
+  <div id="progress-error" role="alert" hidden></div>
+  <dialog id="import-preview" aria-labelledby="import-preview-title">
+    <h2 id="import-preview-title">导入预览</h2>
+    <p id="preview-updates"></p>
+    <pre id="preview-rows" tabindex="0" style="max-height: 50vh; max-width: 75vw; overflow: auto; white-space: pre-wrap"></pre>
+    <form method="dialog"><button>返回</button></form>
+    <button id="confirm-import" class="btn btn-primary">确认导入</button>
+  </dialog>
   <div class="toast-container" id="toast-container" aria-live="polite"></div>
 
+  <script src="/static/learning.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

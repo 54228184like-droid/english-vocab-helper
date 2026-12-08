@@ -362,6 +362,9 @@ function populateVoiceSelects() {
       .map((v) => `<option value="${escapeHtml(v.id)}">${escapeHtml(v.label)}</option>`)
       .join("");
   }
+  if (typeof applyAudioPreferences === "function") {
+    applyAudioPreferences();
+  }
 }
 
 function syncCategorySelects() {
@@ -391,7 +394,22 @@ function syncCategorySelects() {
   }
 }
 
+function getTodayReviewWords() {
+  const today = todayISO();
+  const priority = word => word["掌握状态"] === "需重点复习" ? 0
+    : (word.progress?.next_review_date || word.progress?.last_reviewed) ? 1 : 2;
+  const due = word => word.progress?.next_review_date || word.progress?.last_reviewed?.slice(0, 10) || "";
+  return state.vocab.filter(word => priority(word) === 0 || !word.progress?.next_review_date || due(word) <= today)
+    .sort((a, b) => priority(a) - priority(b) || due(a).localeCompare(due(b)));
+}
+
+function renderTodayReviewCount() {
+  $("today-review-count").textContent = getTodayReviewWords().length;
+}
+
 function renderStats() {
+  renderTodayReviewCount();
+  renderLearning();
   const s = state.stats;
   $("stat-total").textContent = s.total;
   $("stat-mastered").textContent = s.mastered;
@@ -423,6 +441,7 @@ function renderAll() {
 
 function switchTab(tabName) {
   state.activeTab = tabName;
+  if (tabName === "learning") renderLearning();
   document.querySelectorAll(".nav-tab").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === tabName);
   });
@@ -668,42 +687,58 @@ function openImportModal() {
 }
 
 async function handleSubmitImport() {
-  const dupMode = document.querySelector('input[name="dup-mode"]:checked')?.value || "skip";
-  const resultBox = $("import-result");
-  resultBox.classList.add("hidden");
-
+  const submit = $("btn-submit-import");
+  const dialog = $("import-preview");
+  const confirm = $("confirm-import");
+  const mode = document.querySelector('input[name="dup-mode"]:checked')?.value || "skip";
+  const file = activeImportTab === "file" ? $("import-file-input").files[0] : null;
+  if (activeImportTab === "file" && !file) {
+    showToast("请先选择一个 CSV 文件。", "error");
+    return;
+  }
+  const text = $("import-paste-text").value;
+  async function send(preview, token) {
+    if (!file) return apiJson("/api/vocab/import", {
+      method: "POST", body: JSON.stringify({text, duplicate_mode: mode, preview, token}),
+    });
+    const body = new FormData();
+    body.append("file", file);
+    body.append("duplicate_mode", mode);
+    body.append("preview", preview ? "1" : "0");
+    if (token) body.append("token", token);
+    const response = await fetch("/api/vocab/import", {method: "POST", body});
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.message);
+    return data;
+  }
+  submit.disabled = true;
+  confirm.disabled = true;
+  $("preview-updates").textContent = "";
   try {
-    let data;
-    if (activeImportTab === "paste") {
-      const text = $("import-paste-text").value;
-      data = await apiJson("/api/vocab/import", {
-        method: "POST",
-        body: JSON.stringify({ text, duplicate_mode: dupMode }),
-      });
-    } else {
-      const fileInput = $("import-file-input");
-      if (!fileInput.files || !fileInput.files[0]) {
-        throw new Error("请先选择一个 .csv 文件。");
+    const data = await send(true);
+    $("preview-rows").textContent = data.rows.map((row, i) =>
+      [`第 ${i + 1} 条`, ...Object.entries(row).map(([k, v]) => `${k}：${v}`)].join("\n")
+    ).join("\n\n");
+    $("preview-updates").textContent = data.updates.length
+      ? `将覆盖：${data.updates.join("、")}` : "没有已有词条会被覆盖。";
+    confirm.disabled = false;
+    confirm.onclick = async () => {
+      confirm.disabled = true;
+      try {
+        const result = await send(false, data.token);
+        dialog.close();
+        $("modal-import").classList.add("hidden");
+        showToast(result.message, "success");
+        await refreshVocabOnly();
+      } catch (error) {
+        $("preview-updates").textContent = error.message;
       }
-      const formData = new FormData();
-      formData.append("file", fileInput.files[0]);
-      formData.append("duplicate_mode", dupMode);
-      const res = await fetch("/api/vocab/import", { method: "POST", body: formData });
-      data = await res.json();
-      if (!res.ok || !data.ok) {
-        throw new Error(data.message || "文件导入失败");
-      }
-    }
-
-    resultBox.textContent = data.message;
-    resultBox.className = "import-result ok";
-    resultBox.classList.remove("hidden");
-    showToast(data.message, "success", 3800);
-    await refreshVocabOnly();
-  } catch (err) {
-    resultBox.textContent = err.message;
-    resultBox.className = "import-result err";
-    resultBox.classList.remove("hidden");
+    };
+  } catch (error) {
+    $("preview-rows").textContent = error.message;
+  } finally {
+    submit.disabled = false;
+    dialog.showModal();
   }
 }
 
@@ -737,12 +772,24 @@ function shuffleArray(arr) {
   return a;
 }
 
-function startPracticeRound(customItems = null) {
+function updateRoundRetry(item, retry) {
+  const p = state.practice;
+  if (p.index >= p.initialQueueLength) return;
+  const index = p.queue.findIndex((word, i) => i >= p.initialQueueLength && word._key === item._key);
+  if (retry && index < 0) p.queue.push(item);
+  if (!retry && index >= 0) p.queue.splice(index, 1);
+}
+
+function startPracticeRound(customItems = null, ordered = false) {
+  if (state.practice.ratingPending) return;
+  state.practice.attemptId = null;
   let list = customItems ? [...customItems] : getScopedPracticeWords();
-  if ($("practice-order").value === "shuffle") {
+  if (!ordered && $("practice-order").value === "shuffle") {
     list = shuffleArray(list);
   }
   state.practice.queue = list;
+  state.practice.initialQueueLength = list.length;
+  state.practice.blindPlayedIndex = null;
   state.practice.index = 0;
   state.practice.flipped = false;
   state.practice.flashcardRatedStatus = null;
@@ -756,6 +803,9 @@ function startPracticeRound(customItems = null) {
 }
 
 function renderPracticeStage() {
+  const practice = state.practice;
+  $("blind-control").hidden = practice.mode === "quiz";
+  playBlindWord();
   const stage = $("practice-stage");
   const p = state.practice;
 
@@ -825,6 +875,8 @@ function buildStageHeaderHtml() {
 
 function advanceFlashcard() {
   const p = state.practice;
+  if (p.ratingPending) return;
+  p.attemptId = null;
   p.index += 1;
   p.flipped = false;
   p.flashcardRatedStatus = null;
@@ -865,8 +917,8 @@ function renderFlashcardMode() {
     <div class="flashcard-wrap">
       <div class="flashcard" id="flashcard-card">
         <span class="cat-badge ${getCategoryBadgeClass(item["分类分级"])}">${cat} · 当前：${escapeHtml(item["掌握状态"])}</span>
-        <div class="flashcard-word">${word}</div>
-        <div class="flashcard-phonetic">${phonetic || "（暂无音标）"}</div>
+        <div class="flashcard-word">${blindEnabled() && !p.flipped ? "听发音回忆词义" : word}</div>
+        ${blindEnabled() && !p.flipped ? "" : `<div class="flashcard-phonetic">${phonetic || "（暂无音标）"}</div>`}
         <button class="btn btn-secondary btn-sm" id="fc-speak-word" type="button">🔊 听单词发音 (R)</button>
 
         ${
@@ -981,90 +1033,47 @@ function renderFlashcardMode() {
 
 async function submitFlashcardRate(item, newStatus, isKnown) {
   const p = state.practice;
-  const wasFlippedBeforeClick = p.flipped;
-  const prevRatedStatus = p.flashcardRatedStatus;
-
-  // 情况 1：在「未翻面点选 -> 自动翻面看答案」界面中，用户改点按钮修正状态
-  if (prevRatedStatus !== null) {
-    if (prevRatedStatus === newStatus) {
-      return;
-    }
-    const prevWasKnown = prevRatedStatus === "已掌握";
-    if (prevWasKnown && !isKnown) {
-      p.correctCount = Math.max(0, p.correctCount - 1);
-      p.wrongCount += 1;
-      if (!p.wrongItems.some((w) => w._key === item._key)) {
-        p.wrongItems.push(item);
-      }
-    } else if (!prevWasKnown && isKnown) {
-      p.wrongCount = Math.max(0, p.wrongCount - 1);
-      p.correctCount += 1;
-      p.wrongItems = p.wrongItems.filter((w) => w._key !== item._key);
-    }
-
-    p.flashcardRatedStatus = newStatus;
-    try {
-      const res = await apiJson("/api/vocab/status", {
-        method: "POST",
-        body: JSON.stringify({ word_key: item._key, status: newStatus }),
-      });
-      item["掌握状态"] = newStatus;
-      const found = state.vocab.find((v) => v._key === item._key);
-      if (found) found["掌握状态"] = newStatus;
-      state.stats = res.stats;
-      renderStats();
-      renderVocabTable();
-      renderMistakes();
-      showToast(`已修正为【${newStatus}】`, "success", 2000);
-    } catch (err) {
-      showToast(err.message, "error");
-    }
-    renderFlashcardMode();
-    return;
-  }
-
-  // 情况 2（未翻面直接点选）与 情况 3（先手动翻面再点选）：记录本次刷题状态
-  if (isKnown) {
-    p.correctCount += 1;
-  } else {
-    p.wrongCount += 1;
-    if (!p.wrongItems.some((w) => w._key === item._key)) {
-      p.wrongItems.push(item);
-    }
-  }
-
+  const previous = p.flashcardRatedStatus;
+  if (p.ratingPending || previous === newStatus) return;
+  const wasFlipped = p.flipped;
+  p.attemptId ||= crypto.randomUUID();
+  p.ratingPending = true;
+  const buttons = ["known", "fuzzy", "forgot"].map(name => $(`fc-rate-${name}`)).filter(Boolean);
+  for (const button of buttons) button.disabled = true;
+  let result;
   try {
-    const res = await apiJson("/api/practice/record", {
+    result = await apiJson("/api/practice/record", {
       method: "POST",
-      body: JSON.stringify({
-        word_key: item._key,
-        is_correct: isKnown,
-        mode: "flashcard",
-        new_status: newStatus,
-      }),
+      body: JSON.stringify({word_key: item._key, is_correct: isKnown, mode: "flashcard",
+        new_status: newStatus, attempt_id: p.attemptId}),
     });
-    item["掌握状态"] = newStatus;
-    const found = state.vocab.find((v) => v._key === item._key);
-    if (found) {
-      found["掌握状态"] = newStatus;
-      found.progress = res.detail.progress;
-    }
-    state.stats = res.stats;
-    renderStats();
-    renderVocabTable();
-    renderMistakes();
-  } catch (err) {
-    showToast(err.message, "error");
+  } catch (error) {
+    showToast(error.message, "error");
+    return;
+  } finally {
+    p.ratingPending = false;
+    for (const button of buttons) button.disabled = false;
   }
-
-  if (!wasFlippedBeforeClick) {
-    // 未翻面直接点选：自动翻面看答案、高亮选中按钮、等待用户点「下一词」或按空格/回车
+  if (previous === "已掌握") p.correctCount--;
+  else if (previous !== null) p.wrongCount--;
+  if (isKnown) p.correctCount++;
+  else p.wrongCount++;
+  p.wrongItems = p.wrongItems.filter(word => word._key !== item._key);
+  if (!isKnown) p.wrongItems.push(item);
+  updateRoundRetry(item, newStatus === "需重点复习");
+  item["掌握状态"] = newStatus;
+  const found = state.vocab.find(word => word._key === item._key);
+  if (found) Object.assign(found, {"掌握状态": newStatus, progress: result.detail.progress});
+  state.stats = result.stats;
+  updateReviewHistory(result.detail.review);
+  renderStats();
+  renderVocabTable();
+  renderMistakes();
+  if (wasFlipped && previous === null) advanceFlashcard();
+  else {
     p.flipped = true;
     p.flashcardRatedStatus = newStatus;
     renderFlashcardMode();
-  } else {
-    // 先手动翻开了卡片：保存后直接切到下一词
-    advanceFlashcard();
   }
 }
 
@@ -1184,9 +1193,9 @@ function renderSpellingMode() {
     <div class="spelling-wrap">
       <div class="spelling-prompt">
         <span class="cat-badge ${getCategoryBadgeClass(item["分类分级"])}">${escapeHtml(item["分类分级"])}</span>
-        <div class="spelling-meaning">${escapeHtml(item["界面意思"] || "请听发音拼写")}</div>
+        <div class="spelling-meaning">${blindEnabled() && !result ? "听发音回忆词义并拼写" : escapeHtml(item["界面意思"] || "请听发音拼写")}</div>
         <div class="spelling-hint-row">
-          <span>音标提示：<strong>${escapeHtml(item["音标与拆音"] || "无")}</strong></span>
+          ${blindEnabled() && !result ? "" : `<span>音标提示：<strong>${escapeHtml(item["音标与拆音"] || "无")}</strong></span>`}
           <button class="btn btn-secondary btn-sm" id="sp-speak-btn" type="button">🔊 听发音</button>
         </div>
         ${multiHint ? `<div class="muted-tip mt-6">${multiHint}</div>` : ""}
@@ -1197,7 +1206,7 @@ function renderSpellingMode() {
           type="text"
           id="sp-input"
           class="spelling-input"
-          placeholder="请输入英文单词或短语，按回车提交..."
+          placeholder="输入拼写，回车提交 · 盲听时 Alt+R 重听"
           autocomplete="off"
           autocapitalize="off"
           spellcheck="false"
@@ -1247,6 +1256,7 @@ function renderSpellingMode() {
               ? `<div class="mt-6"><strong>例句：</strong>${escapeHtml(item["生活延伸与超短例句"])}</div>`
               : ""
           }
+          ${renderFormsChipsHtml(item["词形变化与常见搭配"], false)}
           ${
             item["易错点与备注"]
               ? `<div class="fc-note-box mt-6">💡 易错点与备注：${escapeHtml(item["易错点与备注"])}</div>`
@@ -1334,16 +1344,19 @@ async function submitSpellingAnswer(item, rawUserInput) {
         word_key: item._key,
         is_correct: isCorrect,
         mode: "spelling",
+        attempt_id: crypto.randomUUID(),
         new_status: newStatus,
       }),
     });
-    if (newStatus) item["掌握状态"] = newStatus;
+    item["掌握状态"] = res.detail.status;
+    updateRoundRetry(item, !isCorrect);
     const found = state.vocab.find((v) => v._key === item._key);
     if (found) {
-      if (newStatus) found["掌握状态"] = newStatus;
+      found["掌握状态"] = res.detail.status;
       found.progress = res.detail.progress;
     }
     state.stats = res.stats;
+    if (res.detail?.review) updateReviewHistory(res.detail.review);
     renderStats();
     renderVocabTable();
     renderMistakes();
@@ -1359,8 +1372,21 @@ async function submitSpellingAnswer(item, rawUserInput) {
 
 function buildQuizQuestion(item) {
   const direction = Math.random() < 0.5 ? "en2zh" : "zh2en";
-  const pool = state.vocab.filter((v) => v._key !== item._key);
-  const distractors = shuffleArray(pool).slice(0, 3);
+  const labels = new Set();
+  const senses = new Set();
+  const distractors = [];
+  const meaning = word => (word["界面意思"] || "").normalize("NFKC").toLowerCase()
+    .split(/[；;、，,／/]/).map(part => part.trim()).filter(Boolean);
+  const label = word => (direction === "en2zh" ? word["界面意思"] || word["单词/短语"]
+    : word["单词/短语"]).normalize("NFKC").toLowerCase().trim();
+  for (const word of [item, ...shuffleArray(state.practice.queue.filter(v => v._key !== item._key))]) {
+    const parts = meaning(word);
+    if (labels.has(label(word)) || parts.some(part => senses.has(part))) continue;
+    labels.add(label(word));
+    parts.forEach(part => senses.add(part));
+    if (word !== item) distractors.push(word);
+    if (distractors.length === 3) break;
+  }
   const optionItems = shuffleArray([item, ...distractors]);
 
   const options = optionItems.map((opt) => ({
@@ -1508,16 +1534,19 @@ async function submitQuizChoice(chosenKey) {
         word_key: item._key,
         is_correct: isCorrect,
         mode: "quiz",
+        attempt_id: crypto.randomUUID(),
         new_status: newStatus,
       }),
     });
-    if (newStatus) item["掌握状态"] = newStatus;
+    item["掌握状态"] = res.detail.status;
+    updateRoundRetry(item, !isCorrect);
     const found = state.vocab.find((v) => v._key === item._key);
     if (found) {
-      if (newStatus) found["掌握状态"] = newStatus;
+      found["掌握状态"] = res.detail.status;
       found.progress = res.detail.progress;
     }
     state.stats = res.stats;
+    if (res.detail?.review) updateReviewHistory(res.detail.review);
     renderStats();
     renderVocabTable();
     renderMistakes();
@@ -1609,6 +1638,7 @@ function launchMistakePractice(mode) {
 // ---------------- 4. 听力磨耳朵 MP3 导出 ----------------
 
 function getScopedAudioWords() {
+  if (audioPreset) return presetWords(audioPreset);
   const st = $("audio-status-filter").value;
   const cat = $("audio-category-filter").value;
   return state.vocab.filter((item) => {
@@ -1673,6 +1703,7 @@ async function handleGenerateAudio() {
   $("audio-progress-bar").style.width = "5%";
 
   const payload = {
+    ...(audioPreset ? {word_keys: words.map(word => word._key)} : {}),
     status_filter: $("audio-status-filter").value,
     category_filter: $("audio-category-filter").value,
     en_voice: $("audio-en-voice").value,
@@ -1792,6 +1823,35 @@ async function handleOpenAudioFolder() {
 // ---------------- 全局事件绑定 ----------------
 
 function bindEvents() {
+  $("today-review").onclick = () => {
+    if (state.practice.ratingPending) return;
+    const words = getTodayReviewWords();
+    if (!words.length) {
+      showToast("今天的复习已完成。", "success");
+      return;
+    }
+    switchTab("practice");
+    startPracticeRound(words, true);
+  };
+  window.addEventListener("focus", renderTodayReviewCount);
+  setInterval(renderTodayReviewCount, 60000);
+  const restore = $("restore-file");
+  $("restore-backup").onclick = () => restore.click();
+  restore.onchange = async () => {
+    const file = restore.files[0];
+    restore.value = "";
+    if (!file || !window.confirm("恢复会替换当前词库、学习进度与提示词。确认恢复？")) return;
+    const body = new FormData();
+    body.append("file", file);
+    try {
+      const response = await fetch("/api/backup/restore", {method: "POST", body});
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message);
+      location.reload();
+    } catch (error) {
+      showToast(error.message, "error", 6000);
+    }
+  };
   // 主导航切换
   document.querySelectorAll(".nav-tab").forEach((btn) => {
     btn.onclick = () => switchTab(btn.dataset.tab);
@@ -1882,6 +1942,7 @@ function bindEvents() {
   $("btn-mistake-spelling").onclick = () => launchMistakePractice("spelling");
   $("btn-mistake-quiz").onclick = () => launchMistakePractice("quiz");
   $("btn-mistake-audio").onclick = () => {
+    selectAudioPreset(null);
     $("audio-status-filter").value = "需重点复习";
     $("audio-category-filter").value = "all";
     updateAudioScopePreview();
@@ -1943,8 +2004,8 @@ function bindEvents() {
   $("btn-submit-import").onclick = handleSubmitImport;
 
   // 听力导出页事件
-  $("audio-status-filter").onchange = updateAudioScopePreview;
-  $("audio-category-filter").onchange = updateAudioScopePreview;
+  $("audio-status-filter").onchange = () => selectAudioPreset(null);
+  $("audio-category-filter").onchange = () => selectAudioPreset(null);
   [
     "tpl-en-repeat",
     "tpl-pause-en",
@@ -1979,7 +2040,14 @@ function bindEvents() {
   document.addEventListener("keydown", (e) => {
     if (state.activeTab !== "practice") return;
     const tag = (e.target?.tagName || "").toUpperCase();
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (e.code === "Space" && e.target?.closest?.("button, a, [role=button], [contenteditable]")) return;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+      if (e.target.id === "sp-input" && e.altKey && e.key.toLowerCase() === "r" && blindEnabled()) {
+        e.preventDefault();
+        playCurrentPracticeWord();
+      }
+      return;
+    }
     if (!$("modal-word").classList.contains("hidden")) return;
     if (!$("modal-import").classList.contains("hidden")) return;
     if (!$("modal-prompt").classList.contains("hidden")) return;
@@ -1988,7 +2056,9 @@ function bindEvents() {
     if (p.index >= p.queue.length) return;
     const item = p.queue[p.index];
 
+    if (p.mode === "spelling" && e.key.toLowerCase() === "r") playCurrentPracticeWord();
     if (p.mode === "flashcard") {
+      if (p.ratingPending) return;
       if (e.code === "Space") {
         e.preventDefault();
         if (p.flashcardRatedStatus !== null) {
@@ -2029,9 +2099,15 @@ function bindEvents() {
 
 async function initApp() {
   bindEvents();
+  bindLearning();
   try {
     await loadMetaAndVocab();
+    const history = await apiJson("/api/review-history");
+    reviewHistory = history.records;
+    renderLearning();
   } catch (err) {
+    $("progress-error").textContent = err.message;
+    $("progress-error").hidden = false;
     showToast("初始化加载失败：" + err.message, "error", 6000);
   }
 }

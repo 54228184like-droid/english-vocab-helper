@@ -1851,3 +1851,75 @@ textarea:focus {
   .flashcard-actions { grid-template-columns: 1fr; }
   .practice-setup-row { grid-template-columns: 1fr; }
 }
+
+.learning-card { padding: 20px; margin-block: 12px; min-width: 0; }
+.learning-grid, .learning-columns { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); }
+.learning-grid > div { padding: 12px; background: #eff6ff; border-radius: 10px; }
+.learning-grid strong { display: block; font-size: 1.35rem; }
+.learning-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block: 10px; }
+.learning-actions [aria-pressed="true"] {
+  background: #2563eb;
+  color: #ffffff;
+  border-color: #1d4ed8;
+  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.3);
+}
+.learning-actions [aria-pressed="true"]:hover {
+  background: #1d4ed8;
+  color: #ffffff;
+}
+#import-preview {
+  border: none;
+  border-radius: 16px;
+  background: var(--surface);
+  color: var(--text);
+  padding: 20px 24px;
+  width: min(680px, calc(100vw - 36px));
+  max-width: 90vw;
+  max-height: 88vh;
+  overflow: auto;
+  box-shadow: 0 20px 45px rgba(15, 23, 42, 0.24);
+  margin: auto;
+}
+#import-preview::backdrop {
+  background: rgba(15, 23, 42, 0.45);
+}
+#import-preview h2 {
+  margin: 0 0 10px;
+  font-size: 17px;
+}
+#import-preview #preview-updates {
+  margin: 0 0 12px;
+  color: var(--text-muted);
+  font-size: 13.5px;
+}
+#import-preview #preview-rows {
+  margin: 0 0 16px;
+  padding: 12px 14px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  font-size: 13px;
+  line-height: 1.55;
+  max-width: 100% !important;
+}
+#import-preview form[method="dialog"] {
+  display: inline-block;
+  margin-right: 10px;
+}
+#import-preview form[method="dialog"] button {
+  padding: 8px 16px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13.5px;
+  cursor: pointer;
+}
+#import-preview form[method="dialog"] button:hover {
+  background: var(--surface-subtle);
+}
+.learning-card svg { width: 100%; min-width: 440px; display: block; }
+#trend-chart, #retention-chart, #forecast-chart { overflow-x: auto; }
+#goal-progress { width: 100%; accent-color: #2563eb; }
+#blind-control { display: inline-flex; align-items: center; gap: .4em; margin: 8px 0; }
+#blind-control[hidden] { display: none; }

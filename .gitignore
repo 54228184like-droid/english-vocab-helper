@@ -15,6 +15,7 @@ data/tts_cache/
 
 # Personal learning progress
 data/progress.json
+data/review_history.json
 
 # OS, editor & temporary cache files
 .DS_Store

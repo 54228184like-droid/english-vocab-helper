@@ -7,12 +7,15 @@
 from __future__ import annotations
 
 import csv
+import hashlib
+import zipfile
+from uuid import uuid4
 import io
 import json
 import os
 import re
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +23,7 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 VOCAB_CSV_PATH = DATA_DIR / "vocab.csv"
 PROGRESS_JSON_PATH = DATA_DIR / "progress.json"
+REVIEW_HISTORY_PATH = DATA_DIR / "review_history.json"
 PROMPT_TEMPLATE_PATH = DATA_DIR / "prompt_template.txt"
 TTS_CACHE_DIR = DATA_DIR / "tts_cache"
 AUDIO_EXPORTS_DIR = BASE_DIR / "audio_exports"
@@ -385,6 +389,7 @@ def _read_vocab_rows_unlocked() -> list[dict[str, str]]:
 
 def _write_vocab_rows_unlocked(rows: list[dict[str, str]]) -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    _read_progress_unlocked()
     tmp_path = VOCAB_CSV_PATH.with_suffix(".csv.tmp")
     with tmp_path.open("w", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=CSV_HEADERS, extrasaction="ignore")
@@ -398,10 +403,39 @@ def _read_progress_unlocked() -> dict[str, dict[str, Any]]:
     if not PROGRESS_JSON_PATH.exists():
         return {}
     try:
-        data = json.loads(PROGRESS_JSON_PATH.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+        return _parse_progress(PROGRESS_JSON_PATH.read_bytes())
+    except (OSError, ValueError) as exc:
+        try:
+            raw = PROGRESS_JSON_PATH.read_bytes()
+            backup = PROGRESS_JSON_PATH.with_name(
+                f"progress.json.{hashlib.sha256(raw).hexdigest()[:12]}.bak"
+            )
+            if not backup.exists():
+                backup.write_bytes(raw)
+            detail = f"已保留损坏副本 {backup.name}"
+        except OSError:
+            detail = "无法创建损坏副本，原文件已保留"
+        raise ProgressError(f"无法读取学习进度。{detail}。已暂停写入，请从备份恢复。") from exc
+
+
+class ProgressError(ValueError):
+    pass
+
+
+def _parse_progress(raw):
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("进度必须是对象")
+    for entry in data.values():
+        if not isinstance(entry, dict):
+            raise ValueError("进度条目无效")
+        for key in ("correct_count", "wrong_count"):
+            if type(entry.get(key, 0)) is not int or entry.get(key, 0) < 0:
+                raise ValueError("进度计数无效")
+        attempts = entry.get("attempts", {})
+        if not isinstance(attempts, dict) or any(type(v) is not bool for v in attempts.values()):
+            raise ValueError("翻卡记录无效")
+    return data
 
 
 def _write_progress_unlocked(progress: dict[str, dict[str, Any]]) -> None:
@@ -439,6 +473,9 @@ def list_vocab_with_progress() -> list[dict[str, Any]]:
                 "wrong_count": int(prog.get("wrong_count", 0)),
                 "last_reviewed": str(prog.get("last_reviewed", "")),
                 "last_mode": str(prog.get("last_mode", "")),
+                "next_review_date": prog.get("next_review_date", ""),
+                "streak": prog.get("streak", 0),
+                "practice_by_mode": prog.get("practice_by_mode", {}),
             }
             result.append(item)
         return result
@@ -556,11 +593,87 @@ def delete_word(word_key: str) -> tuple[bool, str]:
         return True, "删除成功。"
 
 
+def _parse_history(raw):
+    records = json.loads(raw)
+    if not isinstance(records, list):
+        raise ValueError("复习流水格式无效。")
+    ids = set()
+    for record in records:
+        if (not isinstance(record, dict)
+                or any(not isinstance(record.get(key), str) or not record[key]
+                       for key in ("attempt_id", "word", "timestamp", "mode"))
+                or record["mode"] not in ("flashcard", "spelling", "quiz")
+                or record.get("result") not in ("remembered", "fuzzy", "forgot")
+                or type(record.get("interval_days")) is not int or record["interval_days"] < 0
+                or record["attempt_id"] in ids):
+            raise ValueError("复习流水条目无效。")
+        datetime.fromisoformat(record["timestamp"])
+        ids.add(record["attempt_id"])
+    return records
+
+
+def list_review_history():
+    with _lock:
+        try:
+            return _parse_history(REVIEW_HISTORY_PATH.read_bytes())
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError) as exc:
+            raise ProgressError("无法读取复习流水，已暂停记录。请检查 review_history.json。") from exc
+
+
+def _write_review_history(records):
+    tmp = REVIEW_HISTORY_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, REVIEW_HISTORY_PATH)
+
+
+REVIEW_INTERVALS = (1, 3, 7, 15, 30)
+
+
+def _schedule_review(entry, mode, correct, status, attempt_id, regrade):
+    by_mode = entry.setdefault("practice_by_mode", {})
+    counts = by_mode.setdefault(mode, {"correct_count": 0, "wrong_count": 0})
+    if regrade:
+        baseline = entry["attempt_schedule_base"]
+        counts[baseline["counted"]] -= 1
+    else:
+        baseline = {
+            "streak": entry.get("streak", 0),
+            "tested_streak": entry.get("tested_streak", 0),
+        }
+    streak = baseline["streak"]
+    tested = baseline["tested_streak"]
+    if correct:
+        streak += 1
+        if mode == "flashcard":
+            days = REVIEW_INTERVALS[min(streak, 2) - 1]
+        else:
+            tested += 1
+            days = REVIEW_INTERVALS[min(streak, tested + 2, len(REVIEW_INTERVALS)) - 1]
+    else:
+        days = 1
+        if mode != "flashcard" or status != "待巩固":
+            streak = tested = 0
+    counted = "correct_count" if correct else "wrong_count"
+    counts[counted] += 1
+    entry.update(
+        streak=streak, tested_streak=tested,
+        next_review_date=(datetime.now().date() + timedelta(days=days)).isoformat(),
+        last_attempt_id=attempt_id,
+    )
+    if attempt_id:
+        entry["attempt_schedule_base"] = {**baseline, "counted": counted}
+    else:
+        entry.pop("attempt_schedule_base", None)
+
+
 def record_practice_result(
     word_key: str,
     is_correct: bool,
     mode: str,
     new_status: str | None = None,
+    attempt_id: str | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     """记录一次刷题结果，并按需更新单词掌握状态。"""
     target_key = normalize_word_key(word_key)
@@ -575,10 +688,6 @@ def record_practice_result(
         if matched_row is None:
             return False, "未找到该单词。", {}
 
-        if new_status in VALID_STATUSES and matched_row["掌握状态"] != new_status:
-            matched_row["掌握状态"] = new_status
-            _write_vocab_rows_unlocked(rows)
-
         progress = _read_progress_unlocked()
         entry = progress.get(
             target_key,
@@ -591,18 +700,77 @@ def record_practice_result(
             },
         )
         entry["word"] = matched_row["单词/短语"]
+        history = list_review_history()
+        history_id = attempt_id or str(uuid4())
+        prior_record = next((record for record in history if record["attempt_id"] == history_id), None)
+        if prior_record and mode != "flashcard":
+            if prior_record["mode"] != mode or prior_record["word"] != matched_row["单词/短语"]:
+                return False, "答题编号已存在。", {}
+            return True, "已记录刷题结果。", {"status": matched_row["掌握状态"], "progress": entry, "review": prior_record}
+        if prior_record and (prior_record["mode"] != mode or prior_record["word"] != matched_row["单词/短语"]):
+            return False, "答题编号已存在。", {}
+        timestamp = datetime.now()
+        last_reviewed = entry.get("last_reviewed")
+        try:
+            gap = max(0, (timestamp.date() - datetime.fromisoformat(last_reviewed).date()).days)
+        except (TypeError, ValueError):
+            gap = 0
+        review = {
+            "attempt_id": history_id, "word": matched_row["单词/短语"], "mode": mode,
+            "result": "remembered" if is_correct else "fuzzy" if mode == "flashcard" and new_status == "待巩固" else "forgot",
+            "timestamp": prior_record["timestamp"] if prior_record else timestamp.isoformat(timespec="seconds"),
+            "interval_days": prior_record["interval_days"] if prior_record else gap,
+            "has_previous_review": prior_record.get("has_previous_review", False) if prior_record else bool(last_reviewed),
+        }
+        updated_history = ([review if record is prior_record else record for record in history]
+                           if prior_record else [*history, review])
+        if mode != "flashcard":
+            attempt_id = None
+        attempts = entry.setdefault("attempts", {}) if attempt_id else {}
+        previous = attempts.get(attempt_id)
+        if previous is not None and entry.get("last_attempt_id") != attempt_id:
+            return False, "此翻卡记录已有后续练习，请重新开始。", {}
+        _schedule_review(entry, mode, is_correct, new_status, attempt_id, previous is not None)
+        if previous is not None:
+            key = "correct_count" if previous else "wrong_count"
+            entry[key] -= 1
+        if attempt_id:
+            attempts[attempt_id] = is_correct
         if is_correct:
             entry["correct_count"] = int(entry.get("correct_count", 0)) + 1
         else:
             entry["wrong_count"] = int(entry.get("wrong_count", 0)) + 1
-        entry["last_reviewed"] = now_str()
+        entry["last_reviewed"] = review["timestamp"].replace("T", " ")
         entry["last_mode"] = mode
         progress[target_key] = entry
-        _write_progress_unlocked(progress)
+        old_status = matched_row["掌握状态"]
+        if is_correct and mode in ("spelling", "quiz") and old_status == "需重点复习":
+            new_status = "待巩固"
+        changed = new_status in VALID_STATUSES and old_status != new_status
+        if changed:
+            matched_row["掌握状态"] = new_status
+            _write_vocab_rows_unlocked(rows)
+        history_existed = REVIEW_HISTORY_PATH.exists()
+        history_written = False
+        try:
+            _write_review_history(updated_history)
+            history_written = True
+            _write_progress_unlocked(progress)
+        except OSError:
+            if history_written:
+                if history_existed:
+                    _write_review_history(history)
+                else:
+                    REVIEW_HISTORY_PATH.unlink()
+            if changed:
+                matched_row["掌握状态"] = old_status
+                _write_vocab_rows_unlocked(rows)
+            return False, "学习进度保存失败，请检查文件占用或磁盘空间。", {}
 
         return True, "已记录刷题结果。", {
             "status": matched_row["掌握状态"],
             "progress": entry,
+            "review": review,
         }
 
 
@@ -654,7 +822,7 @@ def _detect_delimiter(text: str) -> str:
     return ","
 
 
-def import_csv_text(text: str, duplicate_mode: str = "skip") -> dict[str, Any]:
+def import_csv_text(text: str, duplicate_mode: str = "skip", preview=False, token=None) -> dict[str, Any]:
     """
     导入 CSV（或 TSV）文本。
     - 自动忽略 Markdown 代码块标记（```csv / ```）、空行以及自带的表头行
@@ -674,69 +842,47 @@ def import_csv_text(text: str, duplicate_mode: str = "skip") -> dict[str, Any]:
         }
 
     delimiter = _detect_delimiter(cleaned_text)
-    reader = csv.reader(
-        io.StringIO(cleaned_text),
-        delimiter=delimiter,
-        quotechar='"',
-        skipinitialspace=True,
-    )
-    raw_lines = [row for row in reader if any(cell.strip() for cell in row)]
-    if not raw_lines:
-        return {
-            "ok": False,
-            "message": "未解析到有效数据行。",
-            "added": 0,
-            "overwritten": 0,
-            "skipped": 0,
-            "invalid": 0,
-        }
-
-    # 检查第一行是否为表头
-    first_row = [c.strip().lstrip("\ufeff") for c in raw_lines[0]]
-    has_header = False
-    header_map: dict[int, str] = {}
-
-    if _is_header_row(first_row):
-        has_header = True
-        for idx, col_name in enumerate(first_row):
-            canon = _canonical_header(col_name)
-            if canon in CSV_HEADERS:
-                header_map[idx] = canon
-
-    data_lines = raw_lines[1:] if has_header else raw_lines
-
-    parsed_rows: list[dict[str, str]] = []
-    invalid_count = 0
-
-    for cols in data_lines:
-        # 跳过混在中间的重复表头行
-        if _is_header_row(cols):
+    # Preserve physical line numbers and quoted multiline fields.
+    source = text.lstrip("\ufeff").splitlines(keepends=True)
+    nonblank = [i for i, line in enumerate(source) if line.strip()]
+    for i in (nonblank[0], nonblank[-1]):
+        if re.fullmatch(r"```[a-zA-Z0-9_+-]*", source[i].strip()):
+            source[i] = "\n"
+    reader = csv.reader(source, delimiter=delimiter, skipinitialspace=True, strict=True)
+    parsed_rows = []
+    errors = []
+    headers = None
+    first = True
+    while True:
+        line = reader.line_num + 1
+        try:
+            cols = next(reader)
+        except StopIteration:
+            break
+        except csv.Error as exc:
+            errors.append(f"第 {line} 行：CSV 格式错误（{exc}）")
+            break
+        if not any(c.strip() for c in cols):
             continue
-
-        row_dict: dict[str, str] = {}
-        if has_header and header_map:
-            for idx, col_name in header_map.items():
-                row_dict[col_name] = cols[idx].strip() if idx < len(cols) else ""
-        else:
-            # 无表头：按固定 9 列顺序解析（兼容旧 8 列，缺省第 9 列自动补空字符串）
-            for idx, col_name in enumerate(CSV_HEADERS):
-                row_dict[col_name] = cols[idx].strip() if idx < len(cols) else ""
-
-        if not row_dict.get("单词/短语", "").strip():
-            invalid_count += 1
+        if first and (_is_header_row(cols) or "单词/短语" in cols):
+            headers = [_canonical_header(c.strip()) for c in cols]
+            if not set(CSV_HEADERS[:8]).issubset(headers) or len(set(headers)) != len(headers):
+                errors.append(f"第 {line} 行：表头必须包含前 8 个标准字段，且列名不可重复")
+            first = False
             continue
-
-        parsed_rows.append(_sanitize_row(row_dict))
-
-    if not parsed_rows:
-        return {
-            "ok": False,
-            "message": "没有找到包含“单词/短语”的有效行，请检查格式是否符合 8 列或 9 列要求。",
-            "added": 0,
-            "overwritten": 0,
-            "skipped": 0,
-            "invalid": invalid_count,
-        }
+        first = False
+        if headers and [_canonical_header(c.strip()) for c in cols] == headers:
+            continue
+        if len(cols) not in ((len(headers),) if headers else (8, 9)):
+            errors.append(f"第 {line} 行：列数异常（{len(cols)} 列），请检查未加引号的英文逗号")
+            continue
+        row = dict(zip(headers or CSV_HEADERS, cols))
+        if not row.get("单词/短语", "").strip():
+            errors.append(f"第 {line} 行：单词/短语不能为空")
+            continue
+        parsed_rows.append(_sanitize_row(row))
+    if errors or not parsed_rows:
+        return {"ok": False, "message": "\n".join(errors) or "没有有效词条。", "errors": errors}
 
     added = 0
     overwritten = 0
@@ -749,6 +895,16 @@ def import_csv_text(text: str, duplicate_mode: str = "skip") -> dict[str, Any]:
             for idx, r in enumerate(existing_rows)
         }
 
+        fingerprint = hashlib.sha256(
+            json.dumps([existing_rows, parsed_rows, duplicate_mode], ensure_ascii=False).encode()
+        ).hexdigest()
+        updates = [item["单词/短语"] for item in parsed_rows
+                   if normalize_word_key(item["单词/短语"]) in index_by_key
+                   and duplicate_mode == "overwrite"]
+        if preview:
+            return {"ok": True, "rows": parsed_rows, "updates": updates, "token": fingerprint}
+        if token != fingerprint:
+            return {"ok": False, "message": "词库或导入内容已变化，请重新预览。"}
         for item in parsed_rows:
             key = normalize_word_key(item["单词/短语"])
             if key in index_by_key:
@@ -769,8 +925,6 @@ def import_csv_text(text: str, duplicate_mode: str = "skip") -> dict[str, Any]:
         summary_parts.append(f"覆盖 {overwritten} 条")
     if skipped:
         summary_parts.append(f"跳过重复 {skipped} 条")
-    if invalid_count:
-        summary_parts.append(f"忽略无效行 {invalid_count} 条")
 
     return {
         "ok": True,
@@ -778,7 +932,7 @@ def import_csv_text(text: str, duplicate_mode: str = "skip") -> dict[str, Any]:
         "added": added,
         "overwritten": overwritten,
         "skipped": skipped,
-        "invalid": invalid_count,
+        "invalid": 0,
     }
 
 
@@ -792,3 +946,63 @@ def export_csv_bytes() -> bytes:
         for row in rows:
             writer.writerow(_sanitize_row(row))
         return buf.getvalue().encode("utf-8-sig")
+
+def _backup_paths():
+    return {f"data/{p.name}": p for p in
+            (VOCAB_CSV_PATH, PROGRESS_JSON_PATH, PROMPT_TEMPLATE_PATH, REVIEW_HISTORY_PATH)}
+
+
+def export_backup():
+    buf = io.BytesIO()
+    with _lock, zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+        _read_progress_unlocked()
+        for name, path in _backup_paths().items():
+            archive.writestr(name, path.read_bytes() if path.exists() else b"[]")
+    return buf.getvalue()
+
+
+def restore_backup(raw):
+    paths = _backup_paths()
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        entries = archive.infolist()
+        names = {i.filename for i in entries}
+        history_name = "data/review_history.json"
+        if (len(entries) != len(names) or names not in (set(paths), set(paths) - {history_name})
+                or sum(i.file_size for i in entries) > 16 * 1024 * 1024):
+            raise ValueError("备份 ZIP 的文件清单或大小无效。")
+        incoming = {name: archive.read(name) for name in names}
+    if history_name in incoming:
+        _parse_history(incoming[history_name])
+    else:
+        paths.pop(history_name)
+    _parse_progress(incoming["data/progress.json"])
+    rows = csv.reader(io.StringIO(incoming["data/vocab.csv"].decode("utf-8-sig")), strict=True)
+    if next(rows, None) != CSV_HEADERS or any(len(row) != 9 or not row[1].strip() for row in rows):
+        raise ValueError("备份词库格式无效。")
+    if not incoming["data/prompt_template.txt"].decode("utf-8").strip():
+        raise ValueError("备份提示词为空。")
+    with _lock:
+        try:
+            _read_progress_unlocked()
+        except ProgressError:
+            pass
+        originals = {name: path.read_bytes() if path.exists() else None for name, path in paths.items()}
+        staged = {name: path.with_suffix(".restore.tmp") for name, path in paths.items()}
+        replaced = []
+        try:
+            for name, path in staged.items():
+                path.write_bytes(incoming[name])
+            for name, path in paths.items():
+                os.replace(staged[name], path)
+                replaced.append(name)
+        except OSError:
+            for name in reversed(replaced):
+                if originals[name] is None:
+                    paths[name].unlink(missing_ok=True)
+                else:
+                    staged[name].write_bytes(originals[name])
+                    os.replace(staged[name], paths[name])
+            raise
+        finally:
+            for path in staged.values():
+                path.unlink(missing_ok=True)
